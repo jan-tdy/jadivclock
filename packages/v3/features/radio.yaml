@@ -1,0 +1,215 @@
+# Radio and announcements on Home Assistant media players.
+#
+#   jc_players:      # up to 3
+#     - {name: "Kitchen", entity: media_player.kitchen}
+#   jc_stations:     # up to 6
+#     - {name: "Jazz", url: "https://example.com/jazz.mp3"}
+#     - {name: "News", url: "...", scripts: ["script.news_kitchen", ""]}
+#   jc_phrases:      # up to 4, needs tts_entity
+#     - {label: "Dinner", text: "Dinner is ready."}
+#   tts_entity: tts.google_translate_en_com   ("" = no speech)
+#   tts_language: "en"
+#
+# A station plays `url` with media_player.play_media; `scripts` lists, per
+# player, a Home Assistant script to run instead ("" = use the url).
+substitutions:
+  jc_players: []
+  jc_stations: []
+  jc_phrases: []
+  tts_entity: ""
+  tts_language: "en"
+
+globals:
+  - id: radio_player
+    type: int
+    restore_value: true
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            <% for p in jc_players[:3] %>
+            s.players.push_back(jc::Player{${ p.name | tojson }, ${ p.entity | tojson }});
+            <% endfor %>
+            static const uint32_t colors[] = {0x7C3AED, 0x2563EB, 0x0D9488, 0xC2410C, 0xBE185D, 0x4D7C0F};
+            <% for st in jc_stations[:6] %>
+            s.stations.push_back(jc::Station{${ st.name | tojson }, ${ st.get("url", "") | tojson }, {<% for sc in st.get("scripts", []) %>${ sc | tojson }, <% endfor %>}, colors[${ loop.index0 }]});
+            <% endfor %>
+            <% for ph in jc_phrases[:4] %>
+            s.phrases.push_back(jc::Phrase{${ ph.label | tojson }, ${ ph.text | tojson }});
+            <% endfor %>
+            if (s.players.empty()) return;
+            s.has_tts = std::string("${tts_entity}").size() > 0;
+            s.radio_player = id(radio_player);
+            s.radio_play = [](int i) { id(radio_play).execute(i); };
+            s.radio_stop = []() { id(radio_stop).execute(); };
+            s.radio_volume = [](float v) { id(radio_volume).execute(v); };
+            s.radio_say = [](const char *msg) { id(radio_say).execute(msg); };
+            s.radio_write = []() { id(tts_open).execute(); };
+            jc::add_app("radio", "Radio", "\U000F0439", 0xF472B6, 0x2A2E38, 70,
+                        []() { id(radio_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            for (int i = 0; i < (int) jc::S().players.size(); i++) {
+              const char *entity = jc::S().players[i].entity;
+              api->subscribe_home_assistant_state(entity, nullptr, [i](esphome::StringRef v) {
+                jc::S().players[i].state = v.str();
+                jc::S().dirty = true;
+              });
+              api->subscribe_home_assistant_state(entity, "volume_level", [i](esphome::StringRef v) {
+                jc::S().players[i].volume = jc::to_float(v.str());
+                jc::S().dirty = true;
+              });
+            }
+
+script:
+  - id: radio_open
+    then:
+      - lvgl.page.show: radio_page
+  # remembers the chosen player across reboots before any action on it
+  - id: radio_remember
+    then:
+      - lambda: 'id(radio_player) = jc::S().radio_player;'
+  - id: radio_play
+    parameters:
+      station: int
+    then:
+      - script.execute: radio_remember
+      - if:
+          condition:
+            lambda: |-
+              const auto &sc = jc::S().stations[station].scripts;
+              return id(radio_player) < (int) sc.size() && sc[id(radio_player)][0] != 0;
+          then:
+            - homeassistant.action:
+                action: script.turn_on
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().stations[station].scripts[id(radio_player)]);'
+          else:
+            - homeassistant.action:
+                action: media_player.play_media
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().players[id(radio_player)].entity);'
+                  media_content_id: !lambda 'return std::string(jc::S().stations[station].url);'
+                  media_content_type: "audio/mpeg"
+  - id: radio_stop
+    then:
+      - script.execute: radio_remember
+      - homeassistant.action:
+          action: media_player.media_stop
+          data:
+            entity_id: !lambda 'return std::string(jc::S().players[id(radio_player)].entity);'
+  - id: radio_volume
+    parameters:
+      level: float
+    then:
+      - script.execute: radio_remember
+      - homeassistant.action:
+          action: media_player.volume_set
+          data:
+            entity_id: !lambda 'return std::string(jc::S().players[id(radio_player)].entity);'
+            volume_level: !lambda |-
+              char b[8];
+              snprintf(b, sizeof(b), "%.2f", level);
+              return std::string(b);
+  - id: radio_say
+    parameters:
+      msg: std::string
+    then:
+      - script.execute: radio_remember
+      - if:
+          condition:
+            lambda: 'return !msg.empty() && jc::S().has_tts;'
+          then:
+            - homeassistant.action:
+                action: tts.speak
+                data:
+                  entity_id: "${tts_entity}"
+                  media_player_entity_id: !lambda 'return std::string(jc::S().players[id(radio_player)].entity);'
+                  message: !lambda 'return msg;'
+                  language: "${tts_language}"
+  - id: tts_open
+    then:
+      - lvgl.page.show: tts_page
+
+lvgl:
+  pages:
+    - id: radio_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 46;
+            lv_obj_set_size(id(radio_box), W, H);
+            jc::radio_build(id(radio_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Radio"}
+        - obj: {id: radio_box, x: 0, y: 46, width: 320, height: 434, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: tts_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_set_pos(id(ta_tts), 6, 42);
+            lv_obj_set_size(id(ta_tts), land ? 340 : 308, land ? 54 : 120);
+            lv_obj_set_pos(id(btn_tts_send), land ? 354 : 6, land ? 42 : 172);
+            lv_obj_set_size(id(btn_tts_send), land ? 120 : 308, land ? 54 : 50);
+            lv_obj_align(id(kb_tts)->obj, LV_ALIGN_BOTTOM_MID, 0, -2);
+            lv_obj_set_size(id(kb_tts)->obj, land ? 476 : 316, land ? 212 : 244);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Say out loud"}
+        - textarea:
+            id: ta_tts
+            x: 6
+            y: 42
+            width: 308
+            height: 120
+            max_length: 160
+            text_font: f_med
+            bg_color: 0x1A1A1A
+            text_color: 0xFFFFFF
+            border_width: 0
+            radius: 16
+            placeholder_text: "What should I say?"
+        - keyboard:
+            id: kb_tts
+            align: BOTTOM_MID
+            y: -2
+            width: 316
+            height: 244
+            mode: TEXT_LOWER
+            textarea: ta_tts
+            bg_color: 0x000000
+            border_width: 0
+            pad_all: 2
+            items: {bg_color: 0x2A2A2A, text_color: 0xFFFFFF, radius: 8, border_width: 0, shadow_width: 0}
+        - button:
+            id: btn_tts_send
+            x: 6
+            y: 172
+            width: 308
+            height: 50
+            radius: 16
+            bg_color: 0x16A34A
+            widgets:
+              - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Speak"}
+            on_click:
+              - script.execute: {id: radio_say, msg: !lambda 'return std::string(lv_textarea_get_text(id(ta_tts)));'}
+              - lvgl.textarea.update: {id: ta_tts, text: ""}
+              - lvgl.page.show: radio_page
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: radio_page}]}

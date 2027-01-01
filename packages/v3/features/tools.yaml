@@ -1,0 +1,382 @@
+# Timer, stopwatch, daily alarm and flashlight.
+globals:
+  - id: timer_remaining
+    type: int
+    initial_value: '0'
+  - id: timer_running
+    type: bool
+    initial_value: 'false'
+  - id: sw_running
+    type: bool
+    initial_value: 'false'
+  - id: sw_start_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: sw_accum_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: alarm_hour
+    type: int
+    restore_value: true
+    initial_value: '7'
+  - id: alarm_min
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: alarm_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: alarm_last_key
+    type: int
+    initial_value: '-1'
+  # backlight to go back to after the flashlight
+  - id: bl_before
+    type: float
+    initial_value: '1.0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            jc::S().busy = []() {
+              return id(ring_loop).is_running() || !lv_obj_has_flag(id(flashlight_dlg), LV_OBJ_FLAG_HIDDEN);
+            };
+            jc::add_app("timer", "Timer", "\U000F051F", 0xFF8A3D, 0x4A2A14, 100,
+                        []() { id(timer_open).execute(); });
+            jc::add_app("stopwatch", "Stopwatch", "\U000F051B", 0x2DD4BF, 0x103B38, 101,
+                        []() { id(stopwatch_open).execute(); });
+            jc::add_app("alarm", "Alarm", "\U000F0020", 0xF472B6, 0x461D36, 102,
+                        []() { id(alarm_open).execute(); });
+            jc::add_app("flashlight", "Light", "\U000F0244", 0xFFC233, 0x43350E, 103,
+                        []() { id(flashlight_on).execute(); });
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(timer_running) && id(timer_remaining) > 0;'
+          then:
+            - lambda: 'id(timer_remaining)--;'
+            - if:
+                condition:
+                  lambda: 'return id(timer_remaining) == 0;'
+                then:
+                  - globals.set: {id: timer_running, value: 'false'}
+                  - script.execute: {id: ring_start, msg: "Time is up!"}
+            - script.execute: timer_refresh
+      - if:
+          condition:
+            lambda: |-
+              auto t = id(sntp_time).now();
+              if (!id(alarm_on) || !t.is_valid()) return false;
+              const int key = t.day_of_year * 1440 + t.hour * 60 + t.minute;
+              return t.hour == id(alarm_hour) && t.minute == id(alarm_min) && key != id(alarm_last_key);
+          then:
+            - lambda: |-
+                auto t = id(sntp_time).now();
+                id(alarm_last_key) = t.day_of_year * 1440 + t.hour * 60 + t.minute;
+            - script.execute: {id: ring_start, msg: "Alarm!"}
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            lambda: 'return id(sw_running);'
+          then:
+            - script.execute: sw_refresh
+
+script:
+  - id: timer_open
+    then:
+      - script.execute: timer_refresh
+      - lvgl.page.show: timer_page
+  - id: timer_refresh
+    then:
+      - lambda: |-
+          char b[8];
+          snprintf(b, sizeof(b), "%02d:%02d", id(timer_remaining) / 60, id(timer_remaining) % 60);
+          lv_label_set_text(id(lbl_timer_disp), b);
+          lv_label_set_text(id(lbl_timer_start), id(timer_running) ? "Pause" : "Start");
+  - id: timer_add
+    parameters:
+      sec: int
+    then:
+      - lambda: |-
+          const int v = id(timer_remaining) + sec;
+          id(timer_remaining) = v > 5999 ? 5999 : v;
+      - script.execute: timer_refresh
+  - id: timer_toggle
+    then:
+      - lambda: |-
+          if (id(timer_running)) id(timer_running) = false;
+          else if (id(timer_remaining) > 0) id(timer_running) = true;
+      - script.execute: timer_refresh
+  - id: timer_reset
+    then:
+      - lambda: |-
+          id(timer_running) = false;
+          id(timer_remaining) = 0;
+      - script.execute: timer_refresh
+
+  - id: stopwatch_open
+    then:
+      - script.execute: sw_refresh
+      - lvgl.page.show: stopwatch_page
+  - id: sw_refresh
+    then:
+      - lambda: |-
+          const uint32_t ms = id(sw_accum_ms) + (id(sw_running) ? (millis() - id(sw_start_ms)) : 0);
+          char b[12];
+          snprintf(b, sizeof(b), "%02u:%02u.%u", (unsigned) ((ms / 60000) % 100), (unsigned) ((ms / 1000) % 60),
+                   (unsigned) ((ms / 100) % 10));
+          lv_label_set_text(id(lbl_sw_disp), b);
+          lv_label_set_text(id(lbl_sw_start), id(sw_running) ? "Stop" : "Start");
+  - id: sw_toggle
+    then:
+      - lambda: |-
+          if (id(sw_running)) {
+            id(sw_accum_ms) += millis() - id(sw_start_ms);
+            id(sw_running) = false;
+          } else {
+            id(sw_start_ms) = millis();
+            id(sw_running) = true;
+          }
+      - script.execute: sw_refresh
+  - id: sw_reset
+    then:
+      - lambda: |-
+          id(sw_running) = false;
+          id(sw_accum_ms) = 0;
+      - script.execute: sw_refresh
+
+  - id: alarm_open
+    then:
+      - script.execute: alarm_refresh
+      - lvgl.page.show: alarm_page
+  - id: alarm_refresh
+    then:
+      - lambda: |-
+          char b[8];
+          snprintf(b, sizeof(b), "%02d:%02d", id(alarm_hour), id(alarm_min));
+          lv_label_set_text(id(lbl_alarm_disp), b);
+          lv_label_set_text(id(lbl_alarm_on), id(alarm_on) ? "On" : "Off");
+          lv_obj_set_style_bg_color(id(btn_alarm_on), lv_color_hex(id(alarm_on) ? 0x16A34A : 0x4B5563), LV_PART_MAIN);
+  - id: alarm_adjust
+    parameters:
+      dh: int
+      dm: int
+    then:
+      - lambda: |-
+          id(alarm_hour) = (id(alarm_hour) + dh + 24) % 24;
+          id(alarm_min) = (id(alarm_min) + dm + 60) % 60;
+      - script.execute: alarm_refresh
+  - id: alarm_toggle
+    then:
+      - lambda: 'id(alarm_on) = !id(alarm_on);'
+      - script.execute: alarm_refresh
+
+  - id: ring_start
+    parameters:
+      msg: std::string
+    then:
+      - script.execute: night_wake
+      - lvgl.label.update: {id: lbl_ring_text, text: !lambda 'return msg;'}
+      - lvgl.widget.show: ring_dlg
+      - script.execute: ring_loop
+  - id: ring_loop
+    mode: restart
+    then:
+      - repeat:
+          count: 40
+          then:
+            - script.execute: {id: beep, count: 3}
+            - delay: 1500ms
+      - lvgl.widget.hide: ring_dlg
+  - id: ring_stop
+    then:
+      - script.stop: ring_loop
+      - lvgl.widget.hide: ring_dlg
+
+  - id: flashlight_on
+    then:
+      - lambda: 'id(bl_before) = id(backlight).remote_values.get_brightness();'
+      - light.turn_on: {id: backlight, brightness: 100%}
+      - lvgl.widget.show: flashlight_dlg
+  - id: flashlight_off
+    then:
+      - lvgl.widget.hide: flashlight_dlg
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda 'return id(bl_before);'
+
+# Each page has a display and one or two button groups; on_load places the
+# groups one under the other (portrait) or so that they fit 320 px (landscape).
+lvgl:
+  pages:
+    - id: timer_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_set_pos(id(lbl_timer_disp), land ? 0 : 0, land ? 46 : 60);
+            lv_obj_set_pos(id(tm_add), 8, land ? 134 : 150);
+            lv_obj_set_pos(id(tm_ctl), land ? 322 : 12, land ? 134 : 270);
+            lv_obj_set_size(id(tm_ctl), land ? 150 : 296, land ? 104 : 122);
+            lv_obj_set_size(id(btn_tm_start), land ? 150 : 296, land ? 48 : 64);
+            lv_obj_set_size(id(btn_tm_reset), land ? 150 : 296, 48);
+            lv_obj_set_y(id(btn_tm_reset), land ? 56 : 74);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Timer"}
+        - label: {id: lbl_timer_disp, align: TOP_MID, y: 60, text_font: f_big, text_color: 0xFFFFFF, text: "00:00"}
+        - obj:
+            id: tm_add
+            x: 8
+            y: 150
+            width: 304
+            height: 104
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            radius: 0
+            scrollable: false
+            widgets:
+              - button: {x: 0, y: 0, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+1 min"}}], on_click: [{script.execute: {id: timer_add, sec: 60}}]}
+              - button: {x: 104, y: 0, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+5 min"}}], on_click: [{script.execute: {id: timer_add, sec: 300}}]}
+              - button: {x: 208, y: 0, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+10 min"}}], on_click: [{script.execute: {id: timer_add, sec: 600}}]}
+              - button: {x: 0, y: 56, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+30 s"}}], on_click: [{script.execute: {id: timer_add, sec: 30}}]}
+              - button: {x: 104, y: 56, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+15 min"}}], on_click: [{script.execute: {id: timer_add, sec: 900}}]}
+              - button: {x: 208, y: 56, width: 96, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "+30 min"}}], on_click: [{script.execute: {id: timer_add, sec: 1800}}]}
+        - obj:
+            id: tm_ctl
+            x: 12
+            y: 270
+            width: 296
+            height: 122
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            radius: 0
+            scrollable: false
+            widgets:
+              - button: {id: btn_tm_start, x: 0, y: 0, width: 296, height: 64, bg_color: 0x16A34A, radius: 16, widgets: [{label: {id: lbl_timer_start, align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Start"}}], on_click: [{script.execute: timer_toggle}]}
+              - button: {id: btn_tm_reset, x: 0, y: 74, width: 296, height: 48, bg_color: 0x4B5563, radius: 16, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Reset"}}], on_click: [{script.execute: timer_reset}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: stopwatch_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_set_y(id(lbl_sw_disp), land ? 70 : 90);
+            lv_obj_set_y(id(btn_sw_start), land ? 170 : 200);
+            lv_obj_set_y(id(btn_sw_reset), land ? 246 : 274);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Stopwatch"}
+        - label: {id: lbl_sw_disp, align: TOP_MID, y: 90, text_font: f_big, text_color: 0xFFFFFF, text: "00:00.0"}
+        - button: {id: btn_sw_start, align: TOP_MID, y: 200, width: 296, height: 64, bg_color: 0x16A34A, radius: 16, widgets: [{label: {id: lbl_sw_start, align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Start"}}], on_click: [{script.execute: sw_toggle}]}
+        - button: {id: btn_sw_reset, align: TOP_MID, y: 274, width: 296, height: 48, bg_color: 0x4B5563, radius: 16, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Reset"}}], on_click: [{script.execute: sw_reset}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: alarm_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_set_y(id(lbl_alarm_disp), land ? 46 : 50);
+            lv_obj_set_pos(id(al_adj), land ? 8 : 12, land ? 134 : 140);
+            lv_obj_set_pos(id(btn_alarm_on), land ? 320 : 12, land ? 134 : 330);
+            lv_obj_set_size(id(btn_alarm_on), land ? 150 : 296, land ? 160 : 60);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Alarm"}
+        - label: {id: lbl_alarm_disp, align: TOP_MID, y: 50, text_font: f_big, text_color: 0xFFFFFF, text: "07:00"}
+        - obj:
+            id: al_adj
+            x: 12
+            y: 140
+            width: 296
+            height: 160
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            radius: 0
+            scrollable: false
+            widgets:
+              - button: {x: 0, y: 0, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Hour +"}}], on_click: [{script.execute: {id: alarm_adjust, dh: 1, dm: 0}}]}
+              - button: {x: 156, y: 0, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Min +1"}}], on_click: [{script.execute: {id: alarm_adjust, dh: 0, dm: 1}}]}
+              - button: {x: 0, y: 56, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Hour -"}}], on_click: [{script.execute: {id: alarm_adjust, dh: -1, dm: 0}}]}
+              - button: {x: 156, y: 56, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Min -1"}}], on_click: [{script.execute: {id: alarm_adjust, dh: 0, dm: -1}}]}
+              - button: {x: 0, y: 112, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Min -10"}}], on_click: [{script.execute: {id: alarm_adjust, dh: 0, dm: -10}}]}
+              - button: {x: 156, y: 112, width: 140, height: 48, radius: 14, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Min +10"}}], on_click: [{script.execute: {id: alarm_adjust, dh: 0, dm: 10}}]}
+        - button:
+            id: btn_alarm_on
+            x: 12
+            y: 330
+            width: 296
+            height: 60
+            bg_color: 0x4B5563
+            radius: 16
+            widgets:
+              - label: {id: lbl_alarm_on, align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Off"}
+            on_click:
+              - script.execute: alarm_toggle
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+  top_layer:
+    widgets:
+      # plain full-screen white layer, tap anywhere to close
+      - obj:
+          id: flashlight_dlg
+          hidden: true
+          align: TOP_LEFT
+          width: 100%
+          height: 100%
+          bg_color: 0xFFFFFF
+          border_width: 0
+          radius: 0
+          scrollable: false
+          widgets:
+            - label: {align: BOTTOM_MID, y: -10, text_font: f_small, text_color: 0x4B5563, text: "Tap to close"}
+          on_click:
+            - script.execute: flashlight_off
+      - obj:
+          id: ring_dlg
+          hidden: true
+          align: TOP_LEFT
+          width: 100%
+          height: 100%
+          bg_opa: TRANSP
+          border_width: 0
+          radius: 0
+          pad_all: 0
+          scrollable: false
+          on_click:
+            - script.execute: ring_stop
+          widgets:
+            - obj:
+                pad_all: 0
+                align: CENTER
+                width: 280
+                height: 170
+                bg_color: 0x2A2410
+                radius: 16
+                border_color: 0xF59E0B
+                border_width: 3
+                scrollable: false
+                widgets:
+                  - label: {id: lbl_ring_text, align: CENTER, width: 250, long_mode: WRAP, text_align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: ""}
+                on_click:
+                  - script.execute: ring_stop

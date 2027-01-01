@@ -1,0 +1,73 @@
+# Every v3 feature enabled. CI / regression copy of examples/v3/full.yaml with
+# local packages.
+substitutions:
+  name: jc-full
+  jc_components: ../../components
+  timezone: Europe/Berlin
+  user_name: "Alex"
+  jc_lights:
+    - {name: "Living room", entity: light.living_room}
+    - {name: "Office", entity: light.office}
+    - {name: "Hall", entity: light.hall, color_temp: false}
+    - {name: "Kitchen's \"big\" lamp", entity: light.kitchen}
+  jc_thermometers:
+    - {name: "Outside", temperature: sensor.outdoor_temperature, humidity: sensor.outdoor_humidity, outdoor: true}
+    - {name: "Living room", temperature: sensor.living_temperature, humidity: sensor.living_humidity}
+    - {name: "Office", temperature: sensor.office_temperature}
+    - {name: "Spálňa", temperature: sensor.bedroom_temperature, humidity: sensor.bedroom_humidity}
+  jc_sliders:
+    - {name: "Heating", entity: input_number.heating, min: 16, max: 26, step: 0.5}
+  jc_players:
+    - {name: "Kitchen", entity: media_player.kitchen}
+    - {name: "Office PC", entity: media_player.office_pc}
+  jc_stations:
+    - {name: "Jazz", url: "https://example.invalid/jazz.mp3"}
+    - {name: "News", url: "https://example.invalid/news.mp3", scripts: ["script.news_kitchen", ""]}
+  jc_phrases:
+    - {label: "Dinner", text: "Dinner is ready."}
+    - {label: "Leaving", text: "We are leaving in a minute."}
+    - {label: "Come here", text: "Please come here."}
+  tts_entity: tts.google_translate_en_com
+  jc_codes:
+    - {label: "Dinner", question: "Announce that dinner is ready?", entity: input_button.dinner, color: "0x92400E"}
+    - {label: "Mood", question: "How is the mood?", entity: input_button.mood, value_entity: input_select.mood, values: ["-", "0", "+"]}
+    - {label: "Hungry", question: "How hungry?", entity: script.hungry, value_entity: input_number.hunger, min: 1, max: 10}
+    - {label: "Courier", entity: scene.courier}
+  codes_reporter_entity: input_select.who
+  codes_reporter_name: "Alex"
+  calendar_entity: calendar.family
+  vacuum_entity: vacuum.robot
+  vacuum_battery: sensor.robot_battery
+  vacuum_status: sensor.robot_status
+  vacuum_room: sensor.robot_room
+  vacuum_progress: sensor.robot_progress
+  map_tracker: device_tracker.phone
+  map_name: "Phone"
+  find_phone_script: script.find_phone
+  jc_excuses: ["Žltý kôň ate my homework."]
+  bc_target_name: "Kitchen panel"
+  jc_home_landscape: ["light:1", "light:2", "vacuum", "temp:2", "temp:3", "calendar"]
+  jc_home_portrait: ["light:1", "light:2", "temp:2", "weather", "vacuum", "calendar"]
+  jc_dock_landscape: ["codes", "lights", "smart", "radio", "extras"]
+  jc_dock_portrait: ["todo", "weather", "codes", "radio"]
+
+packages:
+  core: !include ../../packages/v3/core.yaml
+  hw: !include ../../packages/v3/hw/crowpanel_35.yaml
+  lights: !include ../../packages/v3/features/lights.yaml
+  thermometers: !include ../../packages/v3/features/thermometers.yaml
+  sliders: !include ../../packages/v3/features/sliders.yaml
+  map: !include ../../packages/v3/features/map.yaml
+  vacuum: !include ../../packages/v3/features/vacuum.yaml
+  vacuum_remote: !include ../../packages/v3/features/vacuum_remote_tapo.yaml
+  calendar: !include ../../packages/v3/features/calendar.yaml
+  todoist: !include ../../packages/v3/features/todoist.yaml
+  weather: !include ../../packages/v3/features/weather.yaml
+  rain_alert: !include ../../packages/v3/features/rain_alert.yaml
+  meteogram: !include ../../packages/v3/features/meteogram.yaml
+  radio: !include ../../packages/v3/features/radio.yaml
+  codes: !include ../../packages/v3/features/codes.yaml
+  messages: !include ../../packages/v3/features/messages.yaml
+  send: !include ../../packages/v3/features/send.yaml
+  tools: !include ../../packages/v3/features/tools.yaml
+  extras: !include ../../packages/v3/features/extras.yaml

@@ -1,0 +1,110 @@
+# A page with a picture from a URL, e.g. a meteogram from meteoblue's image API.
+#
+#   secrets.yaml: meteogram_url   (a PNG; keep keys out of your config)
+#
+# The picture is shown 1:1 and can be scrolled. It is downloaded on the first
+# open after boot and again only with the refresh button, at most once an hour:
+# such APIs usually bill per request. With features/weather.yaml the page is
+# opened from the weather page, otherwise from the Apps list.
+globals:
+  # millis() of the last download; 0 = never or failed
+  - id: meteogram_last_ms
+    type: uint32_t
+    initial_value: '0'
+
+image:
+  - platform: online_image
+    id: meteogram_img
+    url: !secret meteogram_url
+    format: PNG
+    type: RGB565
+    buffer_size: 16384
+    update_interval: never
+    on_download_finished:
+      then:
+        - lvgl.image.update: {id: img_meteogram, src: meteogram_img}
+        - lvgl.label.update: {id: lbl_meteogram_status, text: ""}
+        - lvgl.widget.hide: loading_dialog
+    on_error:
+      then:
+        - lvgl.widget.hide: loading_dialog
+        - lvgl.label.update: {id: lbl_meteogram_status, text: "Could not load the picture"}
+        - globals.set: {id: meteogram_last_ms, value: '0'}
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: 'jc::S().image_open = []() { id(open_meteogram).execute(); };'
+    - priority: 650
+      then:
+        - lambda: |-
+            if (!jc::S().has_weather)
+              jc::add_app("meteogram", "Meteogram", "\U000F0595", 0x3FA9F5, 0x17324A, 61,
+                          []() { id(open_meteogram).execute(); });
+
+script:
+  - id: open_meteogram
+    then:
+      - lvgl.page.show: meteogram_page
+      - lambda: 'lv_obj_set_size(id(meteo_scroll), jc::S().landscape ? 480 : 320, jc::S().landscape ? 276 : 436);'
+      - if:
+          condition:
+            lambda: 'return id(meteogram_last_ms) == 0;'
+          then:
+            - script.execute: start_meteogram_download
+  - id: refresh_meteogram
+    then:
+      - if:
+          condition:
+            lambda: 'return id(meteogram_last_ms) != 0 && (millis() - id(meteogram_last_ms)) < 3600000UL;'
+          then:
+            - lvgl.label.update:
+                id: lbl_meteogram_status
+                text: !lambda |-
+                  char b[64];
+                  snprintf(b, sizeof(b), "Up to date, refresh in %d min",
+                           (int) ((3600000UL - (millis() - id(meteogram_last_ms))) / 60000UL) + 1);
+                  return std::string(b);
+          else:
+            - script.execute: start_meteogram_download
+  - id: start_meteogram_download
+    then:
+      - lvgl.widget.show: loading_dialog
+      - script.execute: hide_loading_delayed
+      - lvgl.label.update: {id: lbl_meteogram_status, text: ""}
+      - lambda: 'id(meteogram_last_ms) = millis() | 1;'
+      - delay: 100ms
+      - component.update: meteogram_img
+
+lvgl:
+  pages:
+    - id: meteogram_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Meteogram"}
+        - obj:
+            id: meteo_scroll
+            x: 0
+            y: 44
+            width: 100%
+            height: 240
+            bg_color: 0x000000
+            border_width: 0
+            pad_all: 0
+            radius: 0
+            scrollable: true
+            scrollbar_mode: "AUTO"
+            widgets:
+              - image: {id: img_meteogram, src: meteogram_img, align: TOP_LEFT, x: 0, y: 0}
+              - label: {id: lbl_meteogram_status, align: TOP_LEFT, x: 10, y: 10, text_font: f_small, text_color: 0xFFD166, text: ""}
+        - button:
+            {align: TOP_RIGHT, x: -10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F0450"}}],
+             on_click: [{script.execute: refresh_meteogram}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

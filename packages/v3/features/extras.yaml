@@ -1,0 +1,494 @@
+# Odds and ends: countdown, year progress, excuses, a button that does nothing,
+# reaction test, memory game and (optionally) "find my phone".
+#
+#   find_phone_script   script.find_phone   ("" = no button)
+#   jc_excuses          your own lines, added to the built-in ones
+#
+# On the panel the menu is the "Extras" app.
+substitutions:
+  find_phone_script: ""
+  jc_excuses: []
+
+globals:
+  # countdown target; year 0 = the next New Year
+  - id: cd_y
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: cd_m
+    type: int
+    restore_value: true
+    initial_value: '1'
+  - id: cd_d
+    type: int
+    restore_value: true
+    initial_value: '1'
+  - id: nic_count
+    type: int
+    restore_value: true
+    initial_value: '0'
+  # reaction test: 0 idle, 1 waiting, 2 tap now, 3 result
+  - id: react_state
+    type: int
+    initial_value: '0'
+  - id: react_t0
+    type: uint32_t
+    initial_value: '0'
+  - id: react_best
+    type: uint32_t
+    initial_value: '0'
+  - id: pex_val
+    type: std::array<uint8_t, 12>
+  - id: pex_open
+    type: std::array<uint8_t, 12>
+  - id: pex_first
+    type: int
+    initial_value: '-1'
+  - id: pex_lock
+    type: bool
+    initial_value: 'false'
+  - id: pex_moves
+    type: int
+    initial_value: '0'
+  - id: pex_pairs
+    type: int
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            jc::S().stay = []() {
+              lv_obj_t *now = lv_screen_active();
+              return now == id(countdown_page)->obj || now == id(year_page)->obj || now == id(memory_page)->obj;
+            };
+            jc::add_app("extras", "Extras", "\U000F1056", 0xB08CE0, 0x32234A, 110,
+                        []() { id(extras_open).execute(); });
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (lv_screen_active() == id(countdown_page)->obj) id(countdown_refresh).execute();
+          if (lv_screen_active() == id(year_page)->obj) id(year_refresh).execute();
+
+script:
+  - id: extras_open
+    then:
+      - lvgl.page.show: extras_page
+  # the target year once the clock is known
+  - id: countdown_default
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (id(cd_y) == 0 && t.is_valid()) id(cd_y) = t.year + 1;
+  - id: countdown_open
+    then:
+      - script.execute: countdown_default
+      - script.execute: countdown_refresh
+      - lvgl.page.show: countdown_page
+  - id: countdown_refresh
+    then:
+      - lambda: |-
+          const bool ny = id(cd_m) == 1 && id(cd_d) == 1;
+          auto t = id(sntp_time).now();
+          if (!t.is_valid() || id(cd_y) == 0) {
+            lv_label_set_text(id(lbl_cd_days), "Waiting for the time...");
+            lv_label_set_text(id(lbl_cd_time), "--:--:--");
+            return;
+          }
+          char h[40];
+          if (ny) snprintf(h, sizeof(h), "Countdown to %d", id(cd_y));
+          else snprintf(h, sizeof(h), "Countdown to %d.%d.%d", id(cd_d), id(cd_m), id(cd_y));
+          lv_label_set_text(id(lbl_cd_title), h);
+          esphome::ESPTime target = t;
+          target.year = id(cd_y);
+          target.month = id(cd_m);
+          target.day_of_month = id(cd_d);
+          target.hour = target.minute = target.second = 0;
+          target.recalc_timestamp_local();
+          const long left = (long) (target.timestamp - t.timestamp);
+          if (left <= 0) {
+            if (ny) snprintf(h, sizeof(h), "Happy New Year %d!", id(cd_y));
+            else snprintf(h, sizeof(h), "It's here!");
+            lv_label_set_text(id(lbl_cd_days), h);
+            lv_label_set_text(id(lbl_cd_time), "00:00:00");
+            return;
+          }
+          const long days = left / 86400;
+          const int secs = left % 86400;
+          if (days == 0) snprintf(h, sizeof(h), "Only");
+          else if (days == 1) snprintf(h, sizeof(h), "1 day and");
+          else snprintf(h, sizeof(h), "%ld days and", days);
+          lv_label_set_text(id(lbl_cd_days), h);
+          char b[16];
+          snprintf(b, sizeof(b), "%02d:%02d:%02d", secs / 3600, (secs / 60) % 60, secs % 60);
+          lv_label_set_text(id(lbl_cd_time), b);
+  - id: cd_show
+    then:
+      - lambda: |-
+          char b[8];
+          snprintf(b, sizeof(b), "%d", id(cd_d));
+          lv_label_set_text(id(lbl_cd_d), b);
+          snprintf(b, sizeof(b), "%d", id(cd_m));
+          lv_label_set_text(id(lbl_cd_m), b);
+          snprintf(b, sizeof(b), "%d", id(cd_y));
+          lv_label_set_text(id(lbl_cd_y), b);
+  - id: cd_step
+    parameters:
+      dd: int
+      dm: int
+      dy: int
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          const int first = t.is_valid() ? t.year : 2000;
+          id(cd_y) += dy;
+          if (id(cd_y) < first) id(cd_y) = first;
+          if (id(cd_y) > 2099) id(cd_y) = 2099;
+          id(cd_m) = (id(cd_m) - 1 + dm + 12) % 12 + 1;
+          static const int len[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+          const int y = id(cd_y);
+          int max = len[id(cd_m) - 1];
+          if (id(cd_m) == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) max = 29;
+          if (dd > 0 && id(cd_d) >= max) id(cd_d) = 1;
+          else if (dd < 0 && id(cd_d) <= 1) id(cd_d) = max;
+          else id(cd_d) += dd;
+          if (id(cd_d) > max) id(cd_d) = max;
+      - script.execute: cd_show
+  - id: cd_preset
+    parameters:
+      month: int
+      day: int
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          id(cd_m) = month;
+          id(cd_d) = day;
+          const bool passed = month < t.month || (month == t.month && day <= t.day_of_month);
+          id(cd_y) = t.year + (passed ? 1 : 0);
+      - script.execute: cd_show
+
+  - id: year_open
+    then:
+      - script.execute: year_refresh
+      - lvgl.page.show: year_page
+  - id: year_refresh
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          const bool leap = t.year % 4 == 0 && (t.year % 100 != 0 || t.year % 400 == 0);
+          const int len = leap ? 366 : 365;
+          const double done = (t.day_of_year - 1) * 86400.0 + t.hour * 3600 + t.minute * 60 + t.second;
+          const double pct = done * 100.0 / (len * 86400.0);
+          char b[48];
+          snprintf(b, sizeof(b), "%.5f %%", pct);
+          lv_label_set_text(id(lbl_year_pct), b);
+          snprintf(b, sizeof(b), "of %d is behind us", t.year);
+          lv_label_set_text(id(lbl_year), b);
+          snprintf(b, sizeof(b), "day %d of %d", t.day_of_year, len);
+          lv_label_set_text(id(lbl_year_day), b);
+          lv_bar_set_value(id(bar_year), (int) (pct * 10), LV_ANIM_OFF);
+
+  - id: find_phone
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return std::string("${find_phone_script}").size() > 0;'
+          then:
+            - homeassistant.action:
+                action: script.turn_on
+                data:
+                  entity_id: "${find_phone_script}"
+            - lvgl.label.update: {id: lbl_find_phone, text: "Ringing..."}
+            - delay: 3s
+            - lvgl.label.update: {id: lbl_find_phone, text: "Find my phone"}
+
+  - id: excuse_next
+    then:
+      - lambda: |-
+          static const char *const V[] = {
+            "I would, but my clock is updating.",
+            "Home Assistant would not let me.",
+            "The cat is sitting on the keyboard.",
+            "I am waiting for the build to finish.",
+            "The robot vacuum is blocking the door.",
+            "The sky is too clear not to observe tonight.",
+            "Mercury is in retrograde, and so is the Wi-Fi.",
+            "It did not sync to my calendar.",
+            "I am on my way. Well, my shoes are.",
+            "The router is rebooting and so am I.",
+            "It is on my list. Next year's.",
+            "The alarm went off in another time zone.",
+            "That will surely be fixed in the next update.",
+            "It works on my machine.",
+            "I cannot, I am counting photons.",
+            "The sensor says that outside is outside.",
+            "Someone has to keep the sofa from running away.",
+            <% for e in jc_excuses %>
+            ${ e | tojson },
+            <% endfor %>
+          };
+          static int last = -1;
+          const int n = sizeof(V) / sizeof(V[0]);
+          int i = esphome::random_uint32() % n;
+          if (i == last) i = (i + 1) % n;
+          last = i;
+          lv_label_set_text(id(lbl_excuse), V[i]);
+
+  - id: react_show
+    parameters:
+      color: int
+      msg: std::string
+    then:
+      - lambda: |-
+          lv_obj_set_style_bg_color(id(btn_react), lv_color_hex(color), LV_PART_MAIN);
+          lv_obj_set_style_text_color(id(lbl_react), lv_color_hex(color == 0x86EFAC ? 0x000000 : 0xFFFFFF), LV_PART_MAIN);
+          lv_label_set_text(id(lbl_react), msg.c_str());
+  - id: react_go
+    mode: restart
+    then:
+      - delay: !lambda 'return 1500 + esphome::random_uint32() % 3500;'
+      - globals.set: {id: react_state, value: '2'}
+      - script.execute: {id: react_show, color: 0x86EFAC, msg: "TAP!"}
+      - lambda: 'id(react_t0) = millis();'
+  - id: react_tap
+    then:
+      - lambda: |-
+          if (id(react_state) == 1) {
+            id(react_go).stop();
+            id(react_state) = 0;
+            id(react_show).execute(0x4B5563, "Too early! Tap again");
+          } else if (id(react_state) == 2) {
+            const uint32_t ms = millis() - id(react_t0);
+            if (id(react_best) == 0 || ms < id(react_best)) id(react_best) = ms;
+            id(react_state) = 3;
+            char b[64];
+            snprintf(b, sizeof(b), "%u ms\nbest %u ms", (unsigned) ms, (unsigned) id(react_best));
+            id(react_show).execute(0x2A2A2A, b);
+          } else {
+            id(react_state) = 1;
+            id(react_show).execute(0xDC2626, "Wait...");
+            id(react_go).execute();
+          }
+
+  - id: pex_draw
+    then:
+      - lambda: |-
+          lv_obj_t *card[12] = {id(pex_0), id(pex_1), id(pex_2), id(pex_3), id(pex_4), id(pex_5),
+                                id(pex_6), id(pex_7), id(pex_8), id(pex_9), id(pex_10), id(pex_11)};
+          static const uint32_t col[6] = {0xDC2626, 0x0EA5E9, 0xCA8A04, 0x9333EA, 0xEA580C, 0x0891B2};
+          static const char *const sym[6] = {"A", "B", "C", "D", "E", "F"};
+          for (int i = 0; i < 12; i++) {
+            const bool open = id(pex_open)[i];
+            const int v = id(pex_val)[i] % 6;
+            lv_obj_set_style_bg_color(card[i], lv_color_hex(open ? col[v] : 0x4B5563), LV_PART_MAIN);
+            lv_label_set_text(lv_obj_get_child(card[i], 0), open ? sym[v] : "?");
+          }
+          char b[48];
+          if (id(pex_pairs) == 6) snprintf(b, sizeof(b), "Done in %d moves!", id(pex_moves));
+          else snprintf(b, sizeof(b), "Moves: %d", id(pex_moves));
+          lv_label_set_text(id(lbl_pex), b);
+  - id: pex_new
+    then:
+      - script.stop: pex_hide
+      - lambda: |-
+          for (int i = 0; i < 12; i++) {
+            id(pex_val)[i] = i / 2;
+            id(pex_open)[i] = 0;
+          }
+          for (int i = 11; i > 0; i--) {
+            const int j = esphome::random_uint32() % (i + 1);
+            std::swap(id(pex_val)[i], id(pex_val)[j]);
+          }
+          id(pex_first) = -1;
+          id(pex_lock) = false;
+          id(pex_moves) = 0;
+          id(pex_pairs) = 0;
+      - script.execute: pex_draw
+  - id: pex_hide
+    parameters:
+      a: int
+      b: int
+    then:
+      - delay: 800ms
+      - lambda: |-
+          id(pex_open)[a] = 0;
+          id(pex_open)[b] = 0;
+          id(pex_lock) = false;
+      - script.execute: pex_draw
+  - id: pex_tap
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          if (id(pex_lock) || id(pex_open)[i]) return;
+          id(pex_open)[i] = 1;
+          if (id(pex_first) < 0) {
+            id(pex_first) = i;
+          } else {
+            const int a = id(pex_first);
+            id(pex_first) = -1;
+            id(pex_moves)++;
+            if (id(pex_val)[a] == id(pex_val)[i]) {
+              id(pex_pairs)++;
+            } else {
+              id(pex_lock) = true;
+              id(pex_hide).execute(a, i);
+            }
+          }
+          id(pex_draw).execute();
+
+lvgl:
+  pages:
+    - id: extras_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            const bool find = std::string("${find_phone_script}").size() > 0;
+            if (find) lv_obj_remove_flag(id(zb_find), LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(id(zb_find), LV_OBJ_FLAG_HIDDEN);
+            const int W = land ? 480 : 320, H = land ? 320 : 480;
+            lv_obj_set_pos(id(zb_find), 6, 46);
+            lv_obj_set_size(id(zb_find), W - 12, land ? 56 : 72);
+            const int top = find ? 46 + (land ? 62 : 78) : 46;
+            lv_obj_t *tile[6] = {id(zb_cd), id(zb_year), id(zb_exc), id(zb_nic), id(zb_react), id(zb_pex)};
+            const auto cells = jc::grid(6, land ? 3 : 2, 6, top, W - 12, H - top - 6, 6);
+            for (int i = 0; i < 6; i++) {
+              lv_obj_set_pos(tile[i], cells[i].x, cells[i].y);
+              lv_obj_set_size(tile[i], cells[i].w, cells[i].h);
+            }
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Extras"}
+        - button:
+            id: zb_find
+            x: 6
+            y: 46
+            width: 308
+            height: 72
+            bg_color: 0x0EA5E9
+            radius: 16
+            widgets:
+              - label: {id: lbl_find_phone, align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Find my phone"}
+            on_click:
+              - script.execute: find_phone
+        - button: {id: zb_cd, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Countdown"}}], on_click: [{script.execute: countdown_open}]}
+        - button: {id: zb_year, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Year in %"}}], on_click: [{script.execute: year_open}]}
+        - button: {id: zb_exc, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Excuses"}}], on_click: [{script.execute: excuse_next}, {lvgl.page.show: excuse_page}]}
+        - button: {id: zb_nic, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Do nothing"}}], on_click: [{lambda: 'lv_label_set_text_fmt(id(lbl_nic), "Pressed: %d x", id(nic_count));'}, {lvgl.page.show: nothing_page}]}
+        - button: {id: zb_react, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Reaction"}}], on_click: [{script.stop: react_go}, {globals.set: {id: react_state, value: "0"}}, {script.execute: {id: react_show, color: 0x2A2A2A, msg: "Tap to start"}}, {lvgl.page.show: reaction_page}]}
+        - button: {id: zb_pex, x: 6, y: 96, width: 146, height: 96, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Memory"}}], on_click: [{script.execute: pex_new}, {lvgl.page.show: memory_page}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: countdown_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {id: lbl_cd_title, align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xD6DAE3, text: "Countdown"}
+        - label: {id: lbl_cd_days, align: TOP_MID, x: 0, y: 70, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - label: {id: lbl_cd_time, align: TOP_MID, x: 0, y: 110, text_font: f_big, text_color: 0xFFFFFF, text: "--:--:--"}
+        - button: {align: BOTTOM_MID, x: 0, y: -14, width: 240, height: 64, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Change"}}], on_click: [{script.execute: cd_show}, {lvgl.page.show: countdown_set_page}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: extras_page}]}
+    - id: countdown_set_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Day . Month . Year"}
+        - button: {align: TOP_MID, x: -100, y: 40, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: cd_step, dd: 1, dm: 0, dy: 0}}]}
+        - button: {align: TOP_MID, x: 0, y: 40, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: cd_step, dd: 0, dm: 1, dy: 0}}]}
+        - button: {align: TOP_MID, x: 100, y: 40, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: cd_step, dd: 0, dm: 0, dy: 1}}]}
+        - label: {id: lbl_cd_d, align: TOP_MID, x: -100, y: 94, text_font: f_status, text_color: 0xFFD166, text: "1"}
+        - label: {id: lbl_cd_m, align: TOP_MID, x: 0, y: 94, text_font: f_status, text_color: 0xFFD166, text: "1"}
+        - label: {id: lbl_cd_y, align: TOP_MID, x: 100, y: 94, text_font: f_status, text_color: 0xFFD166, text: ""}
+        - button: {align: TOP_MID, x: -100, y: 132, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: cd_step, dd: -1, dm: 0, dy: 0}}]}
+        - button: {align: TOP_MID, x: 0, y: 132, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: cd_step, dd: 0, dm: -1, dy: 0}}]}
+        - button: {align: TOP_MID, x: 100, y: 132, width: 96, height: 48, bg_color: 0x2A2A2A, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: cd_step, dd: 0, dm: 0, dy: -1}}]}
+        - button: {align: TOP_MID, x: -76, y: 192, width: 146, height: 48, bg_color: 0x0EA5E9, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "New Year"}}], on_click: [{script.execute: {id: cd_preset, month: 1, day: 1}}]}
+        - button: {align: TOP_MID, x: 76, y: 192, width: 146, height: 48, bg_color: 0x0EA5E9, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Christmas"}}], on_click: [{script.execute: {id: cd_preset, month: 12, day: 24}}]}
+        - button: {align: BOTTOM_MID, x: 0, y: -14, width: 240, height: 56, bg_color: 0x4B5563, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Done"}}], on_click: [{script.execute: countdown_open}]}
+    - id: year_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xD6DAE3, text: "Year in %"}
+        - label: {id: lbl_year_pct, align: TOP_MID, x: 0, y: 60, text_font: f_xl, text_color: 0xFFFFFF, text: "--"}
+        - label: {id: lbl_year, align: TOP_MID, x: 0, y: 115, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - bar: {id: bar_year, align: TOP_MID, y: 155, width: 280, height: 24, min_value: 0, max_value: 1000, value: 0, bg_color: 0x1F2430, indicator: {bg_color: 0x0EA5E9}}
+        - label: {id: lbl_year_day, align: TOP_MID, x: 0, y: 195, text_font: f_med, text_color: 0xD6DAE3, text: ""}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: extras_page}]}
+    - id: excuse_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xD6DAE3, text: "Excuse"}
+        - label: {id: lbl_excuse, align: TOP_MID, y: 60, width: 290, long_mode: WRAP, text_align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: ""}
+        - button: {align: BOTTOM_MID, x: 0, y: -14, width: 240, height: 64, bg_color: 0x0EA5E9, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Next"}}], on_click: [{script.execute: excuse_next}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: extras_page}]}
+    - id: nothing_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xD6DAE3, text: "It does nothing"}
+        - button: {align: TOP_MID, x: 0, y: 55, width: 180, height: 140, bg_color: 0xDC2626, radius: 70, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "NOPE"}}], on_click: [{lambda: 'id(nic_count)++; lv_label_set_text_fmt(id(lbl_nic), "Pressed: %d x", id(nic_count));'}]}
+        - label: {id: lbl_nic, align: TOP_MID, x: 0, y: 215, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: extras_page}]}
+    - id: reaction_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xD6DAE3, text: "Reaction time"}
+        - button: {id: btn_react, align: TOP_MID, y: 44, width: 300, height: 200, bg_color: 0x2A2A2A, radius: 12, widgets: [{label: {id: lbl_react, align: CENTER, text_align: CENTER, text_font: f_status, text_color: 0x000000, text: ""}}], on_press: [{script.execute: react_tap}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.stop: react_go}, {globals.set: {id: react_state, value: "0"}}, {lvgl.page.show: extras_page}]}
+    - id: memory_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {id: lbl_pex, align: TOP_MID, x: 0, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Moves: 0"}
+        - button: {id: pex_0, align: TOP_MID, x: -117, y: 44, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 0}}]}
+        - button: {id: pex_1, align: TOP_MID, x: -39, y: 44, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 1}}]}
+        - button: {id: pex_2, align: TOP_MID, x: 39, y: 44, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 2}}]}
+        - button: {id: pex_3, align: TOP_MID, x: 117, y: 44, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 3}}]}
+        - button: {id: pex_4, align: TOP_MID, x: -117, y: 114, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 4}}]}
+        - button: {id: pex_5, align: TOP_MID, x: -39, y: 114, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 5}}]}
+        - button: {id: pex_6, align: TOP_MID, x: 39, y: 114, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 6}}]}
+        - button: {id: pex_7, align: TOP_MID, x: 117, y: 114, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 7}}]}
+        - button: {id: pex_8, align: TOP_MID, x: -117, y: 184, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 8}}]}
+        - button: {id: pex_9, align: TOP_MID, x: -39, y: 184, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 9}}]}
+        - button: {id: pex_10, align: TOP_MID, x: 39, y: 184, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 10}}]}
+        - button: {id: pex_11, align: TOP_MID, x: 117, y: 184, width: 72, height: 66, widgets: [{label: {align: CENTER, text_font: f_status, text_color: 0xFFFFFF, text: "?"}}], on_click: [{script.execute: {id: pex_tap, i: 11}}]}
+        - button: {align: BOTTOM_MID, x: 0, y: -8, width: 240, height: 50, bg_color: 0x0EA5E9, radius: 16, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "New game"}}], on_click: [{script.execute: pex_new}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: extras_page}]}

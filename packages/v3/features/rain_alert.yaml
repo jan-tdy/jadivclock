@@ -1,0 +1,78 @@
+# Popup "rain in N minutes", checked every 15 minutes with Open-Meteo. Can be
+# switched off from Home Assistant. Quiet while the night clock is shown (the
+# warning still lands in the message history).
+#
+#   weather_lat / weather_lon   coordinates
+substitutions:
+  weather_lat: "52.52"
+  weather_lon: "13.405"
+  rain_text: "Rain in %d min, close the windows"
+
+globals:
+  - id: rain_warned
+    type: bool
+    initial_value: 'false'
+
+switch:
+  - platform: template
+    id: sw_rain_warn
+    name: "Rain warning"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+interval:
+  - interval: 900s
+    startup_delay: 45s
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: sw_rain_warn
+              - wifi.connected:
+              - lambda: 'return lv_display_get_inactive_time(lv_display_get_default()) > 15000;'
+          then:
+            - script.execute: rain_check
+
+script:
+  - id: rain_check
+    then:
+      - http_request.get:
+          url: "https://api.open-meteo.com/v1/forecast?latitude=${weather_lat}&longitude=${weather_lon}&minutely_15=precipitation&forecast_minutely_15=8"
+          capture_response: true
+          max_response_buffer_size: 2kB
+          on_response:
+            then:
+              - lambda: |-
+                  auto doc = json::parse_json(body);
+                  JsonArray mm = doc["minutely_15"]["precipitation"];
+                  if (mm.size() < 5) return;
+                  bool any = false;
+                  for (size_t i = 0; i < mm.size(); i++)
+                    if ((mm[i] | 0.0f) >= 0.1f) any = true;
+                  if (!any) {
+                    id(rain_warned) = false;  // dry again, warn for the next shower
+                    return;
+                  }
+                  if ((mm[0] | 0.0f) >= 0.1f) {
+                    id(rain_warned) = true;  // already raining, nothing to warn about
+                    return;
+                  }
+                  for (int i = 1; i <= 4; i++) {
+                    if ((mm[i] | 0.0f) >= 0.1f && !id(rain_warned)) {
+                      id(rain_warned) = true;
+                      char b[120];
+                      snprintf(b, sizeof(b), ${ rain_text | tojson }, i * 15);
+                      id(rain_show).execute(std::string(b));
+                      return;
+                    }
+                  }
+  - id: rain_show
+    parameters:
+      msg: std::string
+    then:
+      - script.execute: {id: notify, msg: !lambda 'return msg;'}
+      - if:
+          condition:
+            lambda: 'return !id(night_active);'
+          then:
+            - script.execute: {id: popup, msg: !lambda 'return msg;'}

@@ -1,0 +1,218 @@
+# OpenStreetMap card with the position of a device tracker, on the Smart page.
+#
+#   map_tracker   device_tracker.phone
+#   map_name      "Phone"
+substitutions:
+  map_tracker: device_tracker.phone
+  map_name: "Phone"
+
+globals:
+  - id: map_tx
+    type: int
+    initial_value: '-1'
+  - id: map_ty
+    type: int
+    initial_value: '-1'
+  - id: map_px
+    type: int
+    initial_value: '256'
+  - id: map_py
+    type: int
+    initial_value: '256'
+  - id: map_need
+    type: bool
+    initial_value: 'false'
+  - id: map_lat
+    type: float
+    initial_value: 'NAN'
+  - id: map_lon
+    type: float
+    initial_value: 'NAN'
+  - id: map_where
+    type: std::string
+  # widgets of the card currently on screen, set by map_build
+  - id: map_card
+    type: lv_obj_t *
+    initial_value: 'nullptr'
+  - id: map_pane
+    type: lv_obj_t *
+    initial_value: 'nullptr'
+  - id: map_dot
+    type: lv_obj_t *
+    initial_value: 'nullptr'
+  - id: map_status
+    type: lv_obj_t *
+    initial_value: 'nullptr'
+  - id: map_label
+    type: lv_obj_t *
+    initial_value: 'nullptr'
+  - id: map_imgs
+    type: std::array<lv_obj_t *, 4>
+
+# The 2x2 tile mosaic around the position, downloaded on demand.
+image:
+  - platform: online_image
+    id: map_0
+    url: "https://tile.openstreetmap.org/15/0/0.png"
+    format: PNG
+    type: RGB565
+    buffer_size: 8192
+    update_interval: never
+    on_download_finished:
+      then:
+        - script.execute: {id: map_tile_ready, i: 0}
+  - platform: online_image
+    id: map_1
+    url: "https://tile.openstreetmap.org/15/0/0.png"
+    format: PNG
+    type: RGB565
+    buffer_size: 8192
+    update_interval: never
+    on_download_finished:
+      then:
+        - script.execute: {id: map_tile_ready, i: 1}
+  - platform: online_image
+    id: map_2
+    url: "https://tile.openstreetmap.org/15/0/0.png"
+    format: PNG
+    type: RGB565
+    buffer_size: 8192
+    update_interval: never
+    on_download_finished:
+      then:
+        - script.execute: {id: map_tile_ready, i: 2}
+  - platform: online_image
+    id: map_3
+    url: "https://tile.openstreetmap.org/15/0/0.png"
+    format: PNG
+    type: RGB565
+    buffer_size: 8192
+    update_interval: never
+    on_download_finished:
+      then:
+        - script.execute: {id: map_tile_ready, i: 3}
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.map_build = [](lv_obj_t *card, int w, int h) {
+              id(map_card) = card;
+              id(map_pane) = jc::holder(card, 0, 0, 512, 512);
+              for (int i = 0; i < 4; i++) {
+                lv_obj_t *img = lv_image_create(id(map_pane));
+                lv_obj_set_pos(img, (i % 2) * 256, (i / 2) * 256);
+                lv_obj_set_size(img, 256, 256);
+                id(map_imgs)[i] = img;
+              }
+              id(map_status) = jc::centred(card, jc::S().f.small, jc::C_SUB, "Loading map...");
+              id(map_dot) = jc::box(card, 0, 0, 20, 20, jc::C_BLUE, 10);
+              lv_obj_set_style_border_width(id(map_dot), 3, LV_PART_MAIN);
+              lv_obj_set_style_border_color(id(map_dot), lv_color_hex(jc::C_TEXT), LV_PART_MAIN);
+              lv_obj_add_flag(id(map_dot), LV_OBJ_FLAG_HIDDEN);
+              id(map_label) = jc::label(card, jc::S().f.tiny, jc::C_TEXT, 4, h - 18, "${map_name}");
+              lv_obj_set_style_bg_color(id(map_label), lv_color_hex(jc::C_CARD), LV_PART_MAIN);
+              lv_obj_set_style_bg_opa(id(map_label), LV_OPA_COVER, LV_PART_MAIN);
+              // attribution is required by the tile usage policy
+              lv_obj_t *attr = jc::label(card, jc::S().f.tiny, jc::C_TRACK, 0, 0, "© OpenStreetMap");
+              lv_obj_align(attr, LV_ALIGN_TOP_RIGHT, 0, 0);
+              lv_obj_set_style_bg_color(attr, lv_color_hex(jc::C_TEXT), LV_PART_MAIN);
+              lv_obj_set_style_bg_opa(attr, LV_OPA_COVER, LV_PART_MAIN);
+              // tiles already in RAM
+              if (id(map_tx) >= 0) id(map_need) = false;
+              id(map_refresh).execute();
+              if (id(map_tx) >= 0)
+                for (int i = 0; i < 4; i++) id(map_tile_ready).execute(i);
+            };
+            jc::add_app("smart", "Smart", "\U000F07D1", 0x2DD4BF, 0x10332F, 20,
+                        []() { id(smart_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            api->subscribe_home_assistant_state("${map_tracker}", "latitude", [](esphome::StringRef v) {
+              id(map_lat) = jc::to_float(v.str());
+              id(map_refresh).execute();
+            });
+            api->subscribe_home_assistant_state("${map_tracker}", "longitude", [](esphome::StringRef v) {
+              id(map_lon) = jc::to_float(v.str());
+              id(map_refresh).execute();
+            });
+            api->subscribe_home_assistant_state("${map_tracker}", nullptr, [](esphome::StringRef v) {
+              id(map_where) = v.str();
+              id(map_refresh).execute();
+            });
+
+script:
+  - id: map_tile_ready
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          if (!id(map_card) || lv_screen_active() != id(smart_page)->obj) return;
+          esphome::online_image::OnlineImage *img[4] = {id(map_0), id(map_1), id(map_2), id(map_3)};
+          if (img[i]->get_width() == 0) return;
+          lv_image_set_src(id(map_imgs)[i], img[i]->get_lv_image_dsc());
+          lv_obj_invalidate(id(map_imgs)[i]);
+  # Web Mercator, zoom 15; only runs while the Smart page is on screen.
+  - id: map_refresh
+    mode: restart
+    then:
+      - lambda: |-
+          if (!id(map_card) || lv_screen_active() != id(smart_page)->obj) return;
+          const float la = id(map_lat), lo = id(map_lon);
+          if (std::isnan(la) || std::isnan(lo)) {
+            lv_label_set_text(id(map_status), "Position unknown");
+            return;
+          }
+          const double n = 32768.0, rad = la * M_PI / 180.0;
+          const double fx = (lo + 180.0) / 360.0 * n;
+          const double fy = (1.0 - log(tan(rad) + 1.0 / cos(rad)) / M_PI) / 2.0 * n;
+          const int tx = (int) floor(fx - 0.5), ty = (int) floor(fy - 0.5);
+          id(map_px) = (int) ((fx - tx) * 256.0);
+          id(map_py) = (int) ((fy - ty) * 256.0);
+          if (tx != id(map_tx) || ty != id(map_ty)) {
+            id(map_tx) = tx;
+            id(map_ty) = ty;
+            esphome::online_image::OnlineImage *img[4] = {id(map_0), id(map_1), id(map_2), id(map_3)};
+            for (int i = 0; i < 4; i++) {
+              char url[80];
+              snprintf(url, sizeof(url), "https://tile.openstreetmap.org/15/%d/%d.png", tx + i % 2, ty + i / 2);
+              img[i]->set_url(url);
+            }
+            id(map_need) = true;
+          }
+          const int cw = lv_obj_get_style_width(id(map_card), LV_PART_MAIN);
+          const int ch = lv_obj_get_style_height(id(map_card), LV_PART_MAIN);
+          int x = cw / 2 - id(map_px), y = ch / 2 - id(map_py);
+          if (x > 0) x = 0;
+          if (x < cw - 512) x = cw - 512;
+          if (y > 0) y = 0;
+          if (y < ch - 512) y = ch - 512;
+          lv_obj_set_pos(id(map_pane), x, y);
+          lv_obj_set_pos(id(map_dot), id(map_px) + x - 10, id(map_py) + y - 10);
+          lv_obj_remove_flag(id(map_dot), LV_OBJ_FLAG_HIDDEN);
+          const std::string st = id(map_where);
+          const std::string where = st == "home" ? "home" : st == "not_home" ? "away" : st;
+          lv_label_set_text(id(map_label), ("${map_name}: " + where).c_str());
+          lv_label_set_text(id(map_status), "");
+      - if:
+          condition:
+            lambda: 'return id(map_need);'
+          then:
+            - globals.set: {id: map_need, value: 'false'}
+            - component.update: map_0
+            - delay: 300ms
+            - component.update: map_1
+            - delay: 300ms
+            - component.update: map_2
+            - delay: 300ms
+            - component.update: map_3
+
+lvgl:
+  pages:
+    - id: !extend helper_page
+      widgets:
+        - image: {src: map_0}

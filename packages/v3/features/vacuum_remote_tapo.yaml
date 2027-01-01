@@ -1,0 +1,98 @@
+# Drive-pad on the vacuum page for Tapo RV30 (needs the `tapo_rv30`
+# integration with its `remote_drive` action). Requires vacuum.yaml.
+#
+# A held direction repeats every 300 ms; releasing sends stop, and a deadman
+# timer stops the robot after 12 s even if the release is lost.
+globals:
+  - id: rv_remote
+    type: bool
+    initial_value: 'false'
+  - id: rv_pressed
+    type: bool
+    initial_value: 'false'
+  - id: rv_direction
+    type: std::string
+    initial_value: '"forward"'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.rv_toggle = []() { id(rv_remote_toggle).execute(); };
+            s.rv_release = []() { id(rv_release).execute(); };
+            s.rv_press = [](const char *d) { id(rv_press).execute(d); };
+            // never leave the robot under remote control behind
+            s.on_home.push_back([]() { if (id(rv_remote)) id(rv_remote_toggle).execute(); });
+
+script:
+  - id: rv_send
+    parameters:
+      command: std::string
+    then:
+      - homeassistant.action:
+          action: tapo_rv30.remote_drive
+          data:
+            entity_id: ${vacuum_entity}
+            command: !lambda 'return command;'
+  - id: rv_remote_toggle
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return id(rv_remote);'
+          then:
+            - script.stop: rv_loop
+            - script.stop: rv_deadman
+            - globals.set: {id: rv_pressed, value: 'false'}
+            - script.execute: {id: rv_send, command: "stop"}
+            - script.execute: {id: rv_send, command: "exit"}
+            - globals.set: {id: rv_remote, value: 'false'}
+          else:
+            - script.execute: {id: rv_send, command: "enter"}
+            - globals.set: {id: rv_remote, value: 'true'}
+      - lambda: |-
+          jc::S().rv_active = id(rv_remote);
+          jc::S().dirty = true;
+  - id: rv_press
+    parameters:
+      dir: std::string
+    then:
+      - if:
+          condition:
+            lambda: 'return id(rv_remote);'
+          then:
+            - globals.set:
+                id: rv_direction
+                value: !lambda 'return dir;'
+            - globals.set: {id: rv_pressed, value: 'true'}
+            - script.execute: rv_deadman
+            - script.execute: rv_loop
+  - id: rv_loop
+    mode: restart
+    then:
+      - while:
+          condition:
+            lambda: 'return id(rv_remote) && id(rv_pressed);'
+          then:
+            - script.execute:
+                id: rv_send
+                command: !lambda 'return id(rv_direction);'
+            - delay: 300ms
+  - id: rv_deadman
+    mode: restart
+    then:
+      - delay: 12s
+      - script.execute: rv_release
+  - id: rv_release
+    mode: restart
+    then:
+      - script.stop: rv_loop
+      - script.stop: rv_deadman
+      - globals.set: {id: rv_pressed, value: 'false'}
+      - if:
+          condition:
+            lambda: 'return id(rv_remote);'
+          then:
+            - script.execute: {id: rv_send, command: "stop"}

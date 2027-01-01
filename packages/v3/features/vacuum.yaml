@@ -1,0 +1,94 @@
+# Robot vacuum: home card and a page with status, start/pause and dock.
+#
+#   vacuum_entity    vacuum.robot          (required)
+#   vacuum_battery   sensor ... %          (optional, "" = hidden)
+#   vacuum_status    text sensor           (optional, else the entity state)
+#   vacuum_room      text sensor           (optional)
+#   vacuum_progress  sensor ... %          (optional)
+substitutions:
+  vacuum_entity: vacuum.robot
+  vacuum_battery: ""
+  vacuum_status: ""
+  vacuum_room: ""
+  vacuum_progress: ""
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.has_vacuum = true;
+            s.vac.has_battery = std::string("${vacuum_battery}").size() > 0;
+            s.vac.has_progress = std::string("${vacuum_progress}").size() > 0;
+            s.vacuum_open = []() { id(vacuum_open).execute(); };
+            s.vac_command = [](const char *c) { id(vacuum_command).execute(c); };
+            jc::add_app("vacuum", "Vacuum", jc::I_VACUUM, 0x2DD4BF, 0x10332F, 30,
+                        []() { id(vacuum_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            api->subscribe_home_assistant_state("${vacuum_entity}", nullptr, [](esphome::StringRef v) {
+              jc::S().vac.state = v.str();
+              jc::S().dirty = true;
+            });
+            <% if vacuum_battery %>
+            api->subscribe_home_assistant_state("${vacuum_battery}", nullptr, [](esphome::StringRef v) {
+              jc::S().vac.battery = jc::to_float(v.str());
+              jc::S().dirty = true;
+            });
+            <% endif %>
+            <% if vacuum_status %>
+            api->subscribe_home_assistant_state("${vacuum_status}", nullptr, [](esphome::StringRef v) {
+              jc::S().vac.status = v.str();
+              jc::S().dirty = true;
+            });
+            <% endif %>
+            <% if vacuum_room %>
+            api->subscribe_home_assistant_state("${vacuum_room}", nullptr, [](esphome::StringRef v) {
+              jc::S().vac.room = v.str();
+              jc::S().dirty = true;
+            });
+            <% endif %>
+            <% if vacuum_progress %>
+            api->subscribe_home_assistant_state("${vacuum_progress}", nullptr, [](esphome::StringRef v) {
+              jc::S().vac.progress = jc::to_float(v.str());
+              jc::S().dirty = true;
+            });
+            <% endif %>
+
+script:
+  - id: vacuum_open
+    then:
+      - lvgl.page.show: vacuum_page
+  - id: vacuum_command
+    parameters:
+      cmd: std::string
+    then:
+      - homeassistant.action:
+          action: !lambda |-
+            if (cmd == "pause") return "vacuum.pause";
+            if (cmd == "dock") return "vacuum.return_to_base";
+            return "vacuum.start";
+          data:
+            entity_id: ${vacuum_entity}
+
+lvgl:
+  pages:
+    - id: vacuum_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 46;
+            lv_obj_set_size(id(vacuum_box), W, H);
+            jc::vacuum_build(id(vacuum_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Vacuum"}
+        - obj: {id: vacuum_box, x: 0, y: 46, width: 320, height: 434, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

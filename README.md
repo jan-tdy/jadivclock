@@ -6,10 +6,28 @@ GT911 touch). A reduced clock-only build for the CrowPanel 2.4" (ESP32,
 ILI9341, resistive touch) is also included. You compose it from small packages and configure it with
 substitutions - there is no code to edit.
 
-> **Status: v2.** The packages validate with `esphome config` and
-> compile with ESPHome 2026.9.1. Not every feature has been verified on a
-> fresh install yet - see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
-> please open an issue if something misbehaves.
+## v3: new UI and web designer
+
+**[JadivClock Studio](https://jan-tdy.github.io/jadivclock/)** is a web designer for the v3 firmware: choose
+the features, enter your Home Assistant entities, compose the home screen,
+preview landscape (480×320) and phone (320×480) layouts and download a finished
+YAML. Nothing is uploaded anywhere.
+
+To run it locally instead:
+
+```
+python3 -m http.server --directory studio 8000   # then http://localhost:8000
+```
+
+Reference for hand-written configurations: [docs/v3.md](docs/v3.md). v3 needs
+ESPHome 2026.12 or newer and supports the CrowPanel Advance 3.5".
+
+> **Status: v3 is new.** It passes `esphome config`, code generation and a C++
+> syntax check, and its screens were rendered on a PC; it has **not yet been
+> flashed to a panel**. Please open an issue if something misbehaves.
+
+The sections below describe the **v2** packages, which are unchanged and also
+cover the CrowPanel 2.4" (clock only).
 
 ## Features (each one an optional package)
 
@@ -50,6 +68,7 @@ Add the other features the same way. Full walk-through:
 
 ## Documentation
 
+- [v3 reference](docs/v3.md)
 - [Getting started](docs/getting-started.md)
 - [Architecture and design](docs/ARCHITECTURE.md)
 - [Hardware: CrowPanel Advance 3.5"](docs/hardware-crowpanel-35.md)

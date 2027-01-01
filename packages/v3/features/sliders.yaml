@@ -1,0 +1,47 @@
+# Sliders bound to `input_number` or `number` entities (on the Smart page, and as
+# home screen cards "slider:1", ...).
+#
+#   jc_sliders:                      # up to 3
+#     - {name: "Heating", entity: input_number.heating, min: 16, max: 26, step: 1}
+substitutions:
+  jc_sliders: []
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            <% for d in jc_sliders[:3] %>
+            s.sliders.push_back(jc::Slider{${ d.name | tojson }, ${ d.entity | tojson }, (float) ${ d.get("min", 0) }, (float) ${ d.get("max", 100) }, (float) ${ d.get("step", 1) }});
+            <% endfor %>
+            if (s.sliders.empty()) return;
+            s.slider_set = [](int i, float v) { id(slider_set).execute(i, v); };
+            jc::add_app("smart", "Smart", "\U000F07D1", 0x2DD4BF, 0x10332F, 20,
+                        []() { id(smart_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            for (int i = 0; i < (int) jc::S().sliders.size(); i++)
+              api->subscribe_home_assistant_state(jc::S().sliders[i].entity, nullptr, [i](esphome::StringRef v) {
+                jc::S().sliders[i].value = jc::to_float(v.str());
+                jc::S().dirty = true;
+              });
+
+script:
+  - id: slider_set
+    parameters:
+      i: int
+      value: float
+    then:
+      - homeassistant.action:
+          action: !lambda |-
+            const std::string e = jc::S().sliders[i].entity;
+            return e.rfind("number.", 0) == 0 ? "number.set_value" : "input_number.set_value";
+          data:
+            entity_id: !lambda 'return std::string(jc::S().sliders[i].entity);'
+            value: !lambda |-
+              char b[16];
+              snprintf(b, sizeof(b), "%g", value);
+              return std::string(b);
