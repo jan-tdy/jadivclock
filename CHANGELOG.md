@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## v3.0.0
 
+- **v3 UI and JadivClock Studio.** New packages in `packages/v3/` for the
+  CrowPanel Advance 3.5": the home screen and list pages are laid out at runtime
+  from your lists (lights, thermometers, players, codes, ...), so any number of
+  things fills the screen without gaps. New: calendar week view, 24 h
+  temperature graphs, vacuum drive pad, radio, quick codes, night clock, rain
+  warning, timer, stopwatch, alarm, extras. Uses `mipi_spi` and the vendor gamma
+  table. Needs ESPHome 2026.12 or newer. The web designer in `studio/` writes
+  the configuration for you. The v2 packages are unchanged.
 - **CrowPanel 2.4"** (ESP32, ILI9341, XPT2046): new `hw/crowpanel_24.yaml` and
   `ui/base_24.yaml` (320x240 landscape clock, settings, Wi-Fi status). Feature
   packages are not adapted to this panel yet. See

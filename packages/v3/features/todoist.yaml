@@ -1,0 +1,353 @@
+# Todoist task list: today's and overdue tasks as cards, complete them or move
+# them to the next quarter hour.
+#
+#   secrets.yaml: todoist_token
+#   todoist_filter_today / todoist_filter_overdue: Todoist filter queries, e.g.
+#     "(today | overdue) & assigned to: me" in a shared workspace.
+#
+# With features/calendar.yaml the next calendar event is listed among the tasks.
+substitutions:
+  todoist_filter_today: "today | overdue"
+  todoist_filter_overdue: "overdue"
+  todoist_token: !secret todoist_token
+
+globals:
+  - id: todo_v_title
+    type: std::vector<std::string>
+  - id: todo_v_time
+    type: std::vector<std::string>
+  - id: todo_v_id
+    type: std::vector<std::string>
+  # bits 0-2 priority, 8 repeats, 16 calendar event
+  - id: todo_v_flag
+    type: std::vector<int>
+  - id: todo_loaded
+    type: bool
+    initial_value: 'false'
+  - id: todo_overdue_tab
+    type: bool
+    initial_value: 'false'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.todo_today = []() { id(todo_open).execute(false); };
+            s.todo_overdue = []() { id(todo_open).execute(true); };
+            jc::add_app("todo", "Tasks", "\U000F0756", 0xFF6B6B, 0x481D21, 50,
+                        []() { id(todo_open).execute(false); });
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (lv_screen_active() == id(todo_page)->obj) lv_label_set_text(id(lbl_todo_clock), jc::S().clock.c_str());
+
+script:
+  - id: todo_open
+    parameters:
+      overdue: bool
+    then:
+      - lambda: 'id(todo_overdue_tab) = overdue;'
+      - lvgl.page.show: todo_page
+      - script.execute: fetch_todos
+  - id: todo_render
+    then:
+      - lambda: |-
+          if (lv_screen_active() == id(todo_page)->obj)
+            lv_obj_send_event(id(todo_page)->obj, LV_EVENT_SCREEN_LOAD_START, nullptr);
+  - id: fetch_todos
+    then:
+      - lvgl.widget.show: loading_dialog
+      - script.execute: hide_loading_delayed
+      # the request blocks the loop: let LVGL draw the dialog first
+      - delay: 100ms
+      - http_request.get:
+          url: !lambda |-
+            return std::string("https://api.todoist.com/api/v1/tasks/filter?query=") +
+                   (id(todo_overdue_tab) ? "${ todoist_filter_overdue | urlencode }" : "${ todoist_filter_today | urlencode }");
+          request_headers:
+            Authorization: "Bearer ${todoist_token}"
+          capture_response: true
+          # up to 50 tasks of ~800 bytes each, allocated in PSRAM
+          max_response_buffer_size: 64kB
+          on_response:
+            then:
+              - lambda: |-
+                  struct TaskInfo {
+                    std::string sort_key, time, title, task_id;
+                    int flag;
+                  };
+                  std::vector<TaskInfo> timed, allday;
+                  auto doc = json::parse_json(body);
+                  if (response->status_code != 200 || doc.isNull()) {
+                    ESP_LOGW("todo", "status=%d len=%d", response->status_code, (int) body.size());
+                    timed.push_back(TaskInfo{"0", "", "Could not load the tasks", "", 16});
+                  }
+                  JsonArray results = doc["results"];
+                  if (!doc.isNull() && !results.isNull()) {
+                    // days since 1970 (Howard Hinnant's days_from_civil): no timegm() in newlib
+                    auto to_epoch = [](int y, int mo, int d, int h, int mi, int s) -> time_t {
+                      y -= mo <= 2;
+                      long era = (y >= 0 ? y : y - 399) / 400;
+                      unsigned yoe = (unsigned) (y - era * 400);
+                      unsigned doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+                      unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                      return (time_t) (era * 146097 + (long) doe - 719468) * 86400 + h * 3600 + mi * 60 + s;
+                    };
+                    for (JsonObject t : results) {
+                      JsonObject due = t["due"];
+                      const char *content = t["content"];
+                      if (due.isNull() || content == nullptr) continue;
+                      const char *tid = t["id"];
+                      // A timed task has "YYYY-MM-DDTHH:MM:SS" in due.date (local
+                      // time); tasks set with due_datetime fill due.datetime in UTC.
+                      const char *dt = due["datetime"];
+                      const char *dd = due["date"];
+                      const bool utc = (dt != nullptr && strlen(dt) >= 16);
+                      if (!utc) dt = (dd != nullptr && strlen(dd) >= 16 && dd[10] == 'T') ? dd : nullptr;
+                      int prio = 5 - (int) (t["priority"] | 1);
+                      prio = prio < 1 ? 1 : prio > 4 ? 4 : prio;
+                      // moving a repeating task would remove its repetition
+                      const int flag = prio | ((due["is_recurring"] | false) ? 8 : 0);
+                      const std::string task_id = tid == nullptr ? "" : tid;
+                      if (dt != nullptr) {
+                        struct tm dtm = {};
+                        int y, mo, d, h, mi;
+                        if (sscanf(dt, "%d-%d-%dT%d:%d", &y, &mo, &d, &h, &mi) != 5) continue;
+                        std::string key = dt;
+                        if (utc) {
+                          auto now = id(sntp_time).now();
+                          const time_t off = to_epoch(now.year, now.month, now.day_of_month, now.hour, now.minute,
+                                                      now.second) - now.timestamp;
+                          const time_t local = to_epoch(y, mo, d, h, mi, 0) + off;
+                          gmtime_r(&local, &dtm);
+                          h = dtm.tm_hour;
+                          mi = dtm.tm_min;
+                          char norm[20];
+                          strftime(norm, sizeof(norm), "%Y-%m-%dT%H:%M:%S", &dtm);
+                          key = norm;
+                        }
+                        char hm[16];
+                        snprintf(hm, sizeof(hm), "%02d:%02d", h, mi);
+                        JsonObject dur = t["duration"];
+                        const char *unit = dur.isNull() ? nullptr : (const char *) dur["unit"];
+                        const int amount = dur.isNull() ? 0 : (int) (dur["amount"] | 0);
+                        if (unit != nullptr && strcmp(unit, "minute") == 0 && amount > 0) {
+                          const int total = h * 60 + mi + amount;
+                          snprintf(hm, sizeof(hm), "%02d:%02d-%02d:%02d", h, mi, (total / 60) % 24, total % 60);
+                        }
+                        timed.push_back(TaskInfo{key, hm, content, task_id, flag});
+                      } else if (dd != nullptr) {
+                        allday.push_back(TaskInfo{dd, "all day", content, task_id, flag});
+                      }
+                      if (timed.size() + allday.size() >= 50) break;
+                    }
+                  }
+                  // the next calendar event, if that feature is installed
+                  const jc::Event &ev = jc::S().event;
+                  if (!id(todo_overdue_tab) && !ev.message.empty() && ev.start.size() >= 19) {
+                    std::string key = ev.start;
+                    key[10] = 'T';
+                    if (ev.all_day == "on" || ev.all_day == "True")
+                      allday.push_back(TaskInfo{key.substr(0, 10), "all day", ev.message, "", 16});
+                    else
+                      timed.push_back(TaskInfo{key, ev.start.substr(11, 5), ev.message, "", 16});
+                  }
+                  auto by_key = [](const TaskInfo &a, const TaskInfo &b) { return a.sort_key < b.sort_key; };
+                  std::sort(timed.begin(), timed.end(), by_key);
+                  std::sort(allday.begin(), allday.end(), by_key);
+                  id(todo_v_title).clear(); id(todo_v_time).clear(); id(todo_v_id).clear(); id(todo_v_flag).clear();
+                  for (const std::vector<TaskInfo> *v : {&timed, &allday}) {
+                    for (const TaskInfo &ti : *v) {
+                      id(todo_v_flag).push_back(ti.flag);
+                      id(todo_v_time).push_back(ti.time);
+                      id(todo_v_title).push_back(ti.title);
+                      id(todo_v_id).push_back(ti.task_id);
+                    }
+                  }
+                  id(todo_loaded) = true;
+              - script.execute: todo_render
+              - lvgl.widget.hide: loading_dialog
+          on_error:
+            then:
+              - lvgl.widget.hide: loading_dialog
+  - id: complete_todo
+    parameters:
+      task_id: std::string
+    then:
+      - if:
+          condition:
+            lambda: 'return !task_id.empty();'
+          then:
+            - lvgl.widget.show: loading_dialog
+            - script.execute: hide_loading_delayed
+            - delay: 100ms
+            - http_request.post:
+                url: !lambda 'return "https://api.todoist.com/api/v1/tasks/" + task_id + "/close";'
+                request_headers:
+                  Authorization: "Bearer ${todoist_token}"
+                capture_response: true
+                max_response_buffer_size: 1kB
+                # re-fetch either way: only the server knows what is true now
+                on_response:
+                  then:
+                    - script.execute: fetch_todos
+                    - lvgl.widget.hide: loading_dialog
+                on_error:
+                  then:
+                    - script.execute: fetch_todos
+                    - lvgl.widget.hide: loading_dialog
+  # Moves a task to the next quarter hour (due_datetime is UTC).
+  - id: reschedule_todo_now
+    parameters:
+      task_id: std::string
+    then:
+      - if:
+          condition:
+            lambda: 'return !task_id.empty();'
+          then:
+            - lvgl.widget.show: loading_dialog
+            - script.execute: hide_loading_delayed
+            - delay: 100ms
+            - http_request.post:
+                url: !lambda 'return "https://api.todoist.com/api/v1/tasks/" + task_id;'
+                request_headers:
+                  Authorization: "Bearer ${todoist_token}"
+                  Content-Type: "application/json"
+                body: !lambda |-
+                  const time_t rounded = ((id(sntp_time).now().timestamp + 899) / 900) * 900;
+                  struct tm utc;
+                  gmtime_r(&rounded, &utc);
+                  char buf[24];
+                  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+                  return std::string("{\"due_datetime\":\"") + buf + "\"}";
+                capture_response: true
+                max_response_buffer_size: 1kB
+                on_response:
+                  then:
+                    - script.execute: fetch_todos
+                    - lvgl.widget.hide: loading_dialog
+                on_error:
+                  then:
+                    - script.execute: fetch_todos
+                    - lvgl.widget.hide: loading_dialog
+
+lvgl:
+  pages:
+    - id: todo_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            const bool over = id(todo_overdue_tab);
+            lv_obj_set_style_bg_color(id(tab_t_today), lv_color_hex(over ? 0x1A1A1A : 0x0EA5E9), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(id(tab_t_over), lv_color_hex(over ? 0x0EA5E9 : 0x1A1A1A), LV_PART_MAIN);
+            // the calendar tab only with features/calendar.yaml
+            const bool cal_tab = (bool) jc::S().calendar_open;
+            if (cal_tab) lv_obj_remove_flag(id(tab_t_cal), LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(id(tab_t_cal), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_x(id(tab_t_today), cal_tab ? -105 : -54);
+            lv_obj_set_x(id(tab_t_over), cal_tab ? 0 : 54);
+            lv_obj_t *box = id(todo_list_container);
+            lv_obj_clean(box);
+            const int cw = land ? 464 : 308;
+            lv_obj_set_width(box, cw + 6);
+            lv_obj_set_height(box, (land ? 320 : 480) - 82);
+            const int n = (int) id(todo_v_title).size();
+            if (n == 0) {
+              lv_obj_t *l = lv_label_create(box);
+              lv_obj_set_width(l, cw);
+              lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+              lv_obj_set_style_text_color(l, lv_color_hex(0xB4BAC6), LV_PART_MAIN);
+              lv_obj_set_style_pad_top(l, 50, LV_PART_MAIN);
+              lv_label_set_text(l, id(todo_loaded) ? "All done, nothing here" : "Loading...");
+              return;
+            }
+            const lv_font_t *f_sm = jc::S().f.small;
+            for (int i = 0; i < n; i++) {
+              const int f = id(todo_v_flag)[i], prio = f & 7;
+              const bool rec = f & 8, cal = f & 16;
+              const uint32_t col = prio == 1 ? 0xFF453A : prio == 2 ? 0xFF9F0A : prio == 3 ? 0x38BDF8
+                                   : cal ? 0xA78BFA : 0x8E95A3;
+              lv_obj_t *card = jc::box(box, 0, 0, cw, 60, 0x1A1A1A, 18);
+              lv_obj_set_height(card, LV_SIZE_CONTENT);
+              lv_obj_set_style_min_height(card, 60, LV_PART_MAIN);
+              lv_obj_set_style_pad_all(card, 10, LV_PART_MAIN);
+              lv_obj_set_style_pad_column(card, 12, LV_PART_MAIN);
+              lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+              if (cal) {
+                jc::box(card, 0, 0, 6, 38, col, 3);
+              } else {
+                // round "done" button
+                lv_obj_t *done = jc::button(card, 0, 0, 32, 32, 0x1A1A1A, 16);
+                lv_obj_set_ext_click_area(done, 12);
+                lv_obj_set_style_border_width(done, 3, LV_PART_MAIN);
+                lv_obj_set_style_border_color(done, lv_color_hex(col), LV_PART_MAIN);
+                jc::on_click(done, [](lv_event_t *e) {
+                  lv_obj_set_style_bg_color(jc::target_of(e), lv_color_hex(0x34D399), LV_PART_MAIN);
+                  const int k = jc::arg_of(e);
+                  if (k < (int) id(todo_v_id).size()) id(complete_todo).execute(id(todo_v_id)[k]);
+                }, i);
+              }
+              lv_obj_t *mid = jc::box(card, 0, 0, 10, 10, 0x1A1A1A, 0);
+              lv_obj_set_style_bg_opa(mid, LV_OPA_TRANSP, LV_PART_MAIN);
+              lv_obj_set_height(mid, LV_SIZE_CONTENT);
+              lv_obj_set_flex_grow(mid, 1);
+              lv_obj_set_flex_flow(mid, LV_FLEX_FLOW_COLUMN);
+              lv_obj_set_style_pad_row(mid, 2, LV_PART_MAIN);
+              lv_obj_remove_flag(mid, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_t *title = lv_label_create(mid);
+              lv_obj_set_width(title, lv_pct(100));
+              lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_WRAP);
+              lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+              lv_label_set_text(title, id(todo_v_title)[i].c_str());
+              lv_obj_t *when = lv_label_create(mid);
+              lv_obj_set_style_text_font(when, f_sm, LV_PART_MAIN);
+              lv_obj_set_style_text_color(when, lv_color_hex(col), LV_PART_MAIN);
+              std::string w = id(todo_v_time)[i];
+              if (cal) w += "  •  calendar";
+              else if (rec) w += "  •  repeats";
+              lv_label_set_text(when, w.c_str());
+              if (!cal && !rec) {
+                lv_obj_t *nowb = jc::button(card, 0, 0, 58, 34, 0x2A2A2A, 17);
+                jc::centred(nowb, f_sm, 0xFFFFFF, "NOW");
+                jc::on_click(nowb, [](lv_event_t *e) {
+                  const int k = jc::arg_of(e);
+                  if (k < (int) id(todo_v_id).size()) id(reschedule_todo_now).execute(id(todo_v_id)[k]);
+                }, i);
+              }
+            }
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Tasks"}
+        - label: {id: lbl_todo_clock, align: TOP_RIGHT, x: -62, y: 14, text_font: f_small, text_color: 0xD6DAE3, text: "--:--"}
+        - button: {id: tab_t_today, align: TOP_MID, x: -105, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x1A1A1A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Today"}}], on_click: [{script.execute: {id: todo_open, overdue: false}}]}
+        - button: {id: tab_t_over, align: TOP_MID, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x1A1A1A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Overdue"}}], on_click: [{script.execute: {id: todo_open, overdue: true}}]}
+        - button: {id: tab_t_cal, align: TOP_MID, x: 105, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x1A1A1A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Calendar"}}], on_click: [{lambda: 'if (jc::S().calendar_open) jc::S().calendar_open();'}]}
+        - obj:
+            id: todo_list_container
+            align: TOP_MID
+            y: 80
+            width: 314
+            height: 398
+            bg_color: 0x000000
+            border_width: 0
+            pad_all: 2
+            text_font: f_med
+            scrollable: true
+            scrollbar_mode: "AUTO"
+            layout: {type: flex, flex_flow: column, pad_row: 8}
+            widgets: []
+        - button:
+            {align: TOP_RIGHT, x: -10, y: 6, width: 44, height: 32, ext_click_area: 12, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F0450"}}],
+             on_click: [{script.execute: fetch_todos}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

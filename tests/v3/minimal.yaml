@@ -1,0 +1,11 @@
+# Smallest useful v3 config: one light, everything else off.
+substitutions:
+  name: jc-minimal
+  jc_components: ../../components
+  jc_lights:
+    - {name: "Lamp", entity: light.lamp}
+
+packages:
+  core: !include ../../packages/v3/core.yaml
+  hw: !include ../../packages/v3/hw/crowpanel_35.yaml
+  lights: !include ../../packages/v3/features/lights.yaml

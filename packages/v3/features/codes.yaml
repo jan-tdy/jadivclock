@@ -1,0 +1,121 @@
+# Quick codes: a grid of buttons that press something in Home Assistant, each
+# with a confirmation, a choice of values or a slider.
+#
+#   jc_codes:        # up to 40
+#     - {label: "Dinner", question: "Announce that dinner is ready?",
+#        entity: input_button.dinner_ready, color: "0x92400E"}
+#     - {label: "Mood", question: "How is the mood?", entity: input_button.mood,
+#        value_entity: input_select.mood, values: ["-", "0", "+"]}
+#     - {label: "Hungry", question: "How hungry?", entity: script.hungry,
+#        value_entity: input_number.hunger, min: 1, max: 10}
+#
+# `entity` may be an input_button, button, script, scene or automation.
+# codes_reporter_entity / codes_reporter_name: optionally an input_select set to
+# the panel owner's name before every code.
+substitutions:
+  jc_codes: []
+  codes_reporter_entity: ""
+  codes_reporter_name: ""
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            <% for c in jc_codes[:40] %>
+            s.codes.push_back(jc::Code{${ c.label | tojson }, ${ c.get("question", c.label) | tojson }, ${ c.entity | tojson }, ${ c.get("color", "0x2A2A2A") }, {<% for v in c.get("values", []) %>${ v | string | tojson }, <% endfor %>}, ${ c.get("value_entity", "") | tojson }, ${ c.get("min", 0) }, ${ c.get("max", 0) }});
+            <% endfor %>
+            if (s.codes.empty()) return;
+            s.code_open = [](int i) {
+              lv_obj_remove_flag(id(codes_overlay), LV_OBJ_FLAG_HIDDEN);
+              jc::code_dialog(id(codes_overlay), i);
+            };
+            s.code_send = [](int i, const char *v) { id(code_send).execute(i, v ? v : ""); };
+            jc::add_app("codes", "Codes", "\U000F00E6", 0xFFC233, 0x43350E, 80,
+                        []() { id(codes_open).execute(); });
+
+script:
+  - id: codes_open
+    then:
+      - lvgl.page.show: codes_page
+  - id: code_send
+    parameters:
+      i: int
+      value: std::string
+    then:
+      - if:
+          condition:
+            lambda: 'return std::string("${codes_reporter_entity}").size() > 0;'
+          then:
+            - homeassistant.action:
+                action: input_select.select_option
+                data:
+                  entity_id: "${codes_reporter_entity}"
+                  option: "${codes_reporter_name}"
+      - if:
+          condition:
+            lambda: |-
+              return !value.empty() && std::string(jc::S().codes[i].value_entity).rfind("input_select.", 0) == 0;
+          then:
+            - homeassistant.action:
+                action: input_select.select_option
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().codes[i].value_entity);'
+                  option: !lambda 'return value;'
+      - if:
+          condition:
+            lambda: |-
+              const std::string e = jc::S().codes[i].value_entity;
+              return !value.empty() && !e.empty() && e.rfind("input_select.", 0) != 0;
+          then:
+            - homeassistant.action:
+                action: !lambda |-
+                  return std::string(jc::S().codes[i].value_entity).rfind("number.", 0) == 0 ? "number.set_value"
+                                                                                              : "input_number.set_value";
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().codes[i].value_entity);'
+                  value: !lambda 'return value;'
+      - homeassistant.action:
+          action: !lambda |-
+            const std::string e = jc::S().codes[i].entity;
+            if (e.rfind("input_button.", 0) == 0) return "input_button.press";
+            if (e.rfind("button.", 0) == 0) return "button.press";
+            if (e.rfind("script.", 0) == 0) return "script.turn_on";
+            if (e.rfind("scene.", 0) == 0) return "scene.turn_on";
+            if (e.rfind("automation.", 0) == 0) return "automation.trigger";
+            return "homeassistant.toggle";
+          data:
+            entity_id: !lambda 'return std::string(jc::S().codes[i].entity);'
+
+lvgl:
+  pages:
+    - id: codes_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 50;
+            lv_obj_set_size(id(codes_box), W, H);
+            jc::codes_build(id(codes_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Codes"}
+        - obj: {id: codes_box, x: 0, y: 46, width: 320, height: 430, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+  top_layer:
+    widgets:
+      - obj:
+          id: codes_overlay
+          hidden: true
+          align: TOP_LEFT
+          width: 100%
+          height: 100%
+          bg_opa: TRANSP
+          border_width: 0
+          radius: 0
+          pad_all: 0
+          scrollable: false

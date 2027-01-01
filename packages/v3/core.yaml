@@ -1,0 +1,813 @@
+# JadivClock v3 core: identity, networking, time, fonts and the shell of the UI
+# (boot, home, apps, smart, settings and night clock pages).
+#
+# Needs one hw/ package. Every feature package plugs into this one.
+#
+# Home screen (all optional; empty lists mean "arrange automatically"):
+#   jc_home_landscape / jc_home_portrait   up to 6 cards, in order:
+#       "light:1" "temp:1" "slider:1" "vacuum" "calendar" "weather" "app:<key>"
+#   jc_dock_landscape (max 5) / jc_dock_portrait (max 4): app keys. An "Apps"
+#       button with everything installed is always added.
+#   app keys: lights smart vacuum calendar todo weather radio codes send
+#       messages timer stopwatch alarm flashlight extras settings
+substitutions:
+  name: jadivclock
+  friendly_name: JadivClock
+  # IANA time zone name, e.g. Europe/Berlin, America/New_York.
+  timezone: UTC
+  log_level: INFO
+  # TLS certificate verification for Todoist / Open-Meteo requests. Keep true
+  # (the API token is sent over these connections); only set false to debug.
+  http_verify_ssl: "true"
+  # "dashboard" = 480x320 landscape, "phone" = 320x480 portrait. The user can
+  # switch on the settings page; this is the first-boot value.
+  ui_default_mode: dashboard
+  greeting: "Hello"
+  user_name: ""
+  # Colour of lit lamps and sliders.
+  accent_color: "0xFF8A00"
+  # Landscape mode returns to the home screen after this many idle seconds
+  # (0 = never).
+  idle_return_seconds: "20"
+  # Night clock defaults (all adjustable on the device).
+  night_from: "22"
+  night_to: "7"
+  night_enabled: "true"
+  # Extra characters for all text fonts (the default covers Latin scripts).
+  font_extra_glyphs: ""
+  jc_home_landscape: []
+  jc_home_portrait: []
+  jc_dock_landscape: []
+  jc_dock_portrait: []
+  # Where the UI engine (components/jadivclock) is taken from.
+  jc_ref: v3.0.0
+  jc_components: github://jan-tdy/jadivclock@${jc_ref}
+  mdi_font: "https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+  # Material Design Icons used by all packages.
+  icon_glyphs: "\U000F0439\U000F0599\U000F0590\U000F0591\U000F0597\U000F0596\U000F0598\U000F0593\U000F067E\U000F050F\U000F0141\U000F0142\U000F0143\U000F0140\U000F04DB\U000F003B\U000F070D\U000F03D7\U000F1056\U000F0595\U000F0756\U000F0493\U000F0244\U000F051F\U000F051B\U000F0020\U000F00E6\U000F0335\U000F07D1\U000F00EF\U000F004D\U000F0450\U000F09E7\U000F05F8\U000F0369\U000F048A"
+  text_glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u00A0¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĲĳĴĵĶķĸĹĺĻļĽľĿŀŁłŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſȘșȚț–—‘’‚“”„•…€№"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.0
+  on_boot:
+    # 800: fonts and settings. 700: features register. 600: they subscribe.
+    - priority: 800
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.f.icon = id(f_icon)->get_lv_font();
+            s.f.icon_s = id(f_icon_s)->get_lv_font();
+            s.f.big = id(f_big)->get_lv_font();
+            s.f.xl = id(f_xl)->get_lv_font();
+            s.f.status = id(f_status)->get_lv_font();
+            s.f.med = id(f_med)->get_lv_font();
+            s.f.small = id(f_small)->get_lv_font();
+            s.f.tiny = id(f_tiny)->get_lv_font();
+            s.accent = ${accent_color};
+            <% for k in jc_home_landscape %>
+            s.home_land.push_back(${ k | tojson });
+            <% endfor %>
+            <% for k in jc_home_portrait %>
+            s.home_port.push_back(${ k | tojson });
+            <% endfor %>
+            <% for k in jc_dock_landscape %>
+            s.dock_land.push_back(${ k | tojson });
+            <% endfor %>
+            <% for k in jc_dock_portrait %>
+            s.dock_port.push_back(${ k | tojson });
+            <% endfor %>
+            s.apps_open = []() { id(apps_open).execute(); };
+            s.settings_open = []() { id(settings_open).execute(); };
+            jc::add_app("settings", "Settings", jc::I_COG, 0xD1D5DB, 0x2A2E38, 200,
+                        []() { id(settings_open).execute(); });
+    - priority: -100
+      then:
+        - if:
+            condition:
+              lambda: 'return id(night_active);'
+            then:
+              - globals.set: {id: night_active, value: 'false'}
+              - light.turn_on:
+                  id: backlight
+                  brightness: !lambda 'return id(bl_day);'
+        # Rotate before the splash renders, so a landscape device does not
+        # flash portrait first on every boot.
+        - if:
+            condition:
+              lambda: 'return id(ui_mode) == "dashboard";'
+            then:
+              - lvgl.display.set_rotation: 270
+        # Leave the splash even when Wi-Fi never connects.
+        - delay: 10s
+        - if:
+            condition:
+              lambda: 'return lv_screen_active() == id(boot_page)->obj;'
+            then:
+              - script.execute: goto_home
+
+external_components:
+  - source: ${jc_components}
+    components: [jadivclock]
+
+jadivclock:
+
+logger:
+  level: ${log_level}
+  hardware_uart: UART0
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # Feature packages subscribe to Home Assistant states from C++.
+  homeassistant_states: true
+  homeassistant_services: true
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  on_connect:
+    then:
+      - if:
+          condition:
+            lambda: 'return lv_screen_active() == id(boot_page)->obj;'
+          then:
+            - script.execute: goto_home
+
+# http_request is synchronous: a request blocks the main loop until it
+# completes. Scripts that call it show a loading dialog first and wait
+# 100ms so LVGL can flush that frame before the call starts.
+http_request:
+  useragent: esphome/jadivclock
+  timeout: 10s
+  verify_ssl: ${http_verify_ssl}
+
+json:
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: ${timezone}
+
+sensor:
+  - platform: internal_temperature
+    name: "ESP32 Temperature"
+    id: esp_temp
+    update_interval: 60s
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi Signal"
+    update_interval: 60s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: wifi_ip
+      name: "IP Address"
+
+globals:
+  - id: ui_mode
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 16
+    initial_value: '"${ui_default_mode}"'
+  # --- night clock ---
+  - id: night_on
+    type: bool
+    restore_value: true
+    initial_value: '${night_enabled}'
+  - id: night_from
+    type: int
+    restore_value: true
+    initial_value: '${night_from}'
+  - id: night_to
+    type: int
+    restore_value: true
+    initial_value: '${night_to}'
+  # minutes without touch before the night clock appears
+  - id: night_idle
+    type: int
+    restore_value: true
+    initial_value: '1'
+  # backlight while the night clock is shown, percent
+  - id: night_pct
+    type: int
+    restore_value: true
+    initial_value: '12'
+  # restored so a reboot during the night can put the day brightness back
+  - id: night_active
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: bl_day
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  # "Try it" on the night page: stay dim even outside the time window
+  - id: night_preview
+    type: bool
+    initial_value: 'false'
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static const char *const WD[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+          static const char *const MON[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+          auto &s = jc::S();
+          auto t = id(sntp_time).now();
+          char b[64];
+          if (t.is_valid()) {
+            snprintf(b, sizeof(b), "%02d:%02d", t.hour, t.minute);
+            s.clock = b;
+            snprintf(b, sizeof(b), "%s %d %s %d", WD[t.day_of_week - 1], t.day_of_month, MON[t.month - 1], t.year);
+            s.date = b;
+          }
+          s.online = wifi::global_wifi_component->is_connected();
+          if (id(wifi_rssi).has_state()) snprintf(b, sizeof(b), "WiFi %.0f dBm", id(wifi_rssi).state);
+          else snprintf(b, sizeof(b), "WiFi --");
+          s.wifi = b;
+          s.outside = "";
+          for (const auto &th : s.thermos)
+            if (th.outdoor && !std::isnan(th.temp)) {
+              snprintf(b, sizeof(b), "%.0f° outside", th.temp);
+              s.outside = b;
+              break;
+            }
+          s.greeting = "${greeting}";
+          if (std::string("${user_name}").size()) s.greeting += " ${user_name}";
+          if (!s.outside.empty()) s.greeting += " · " + s.outside;
+          jc::home_header_update();
+          if (id(night_active)) id(night_refresh).execute();
+          if (lv_screen_active() == id(settings_page)->obj) {
+            snprintf(b, sizeof(b), "CPU: %.1f °C", id(esp_temp).state);
+            lv_label_set_text(id(lbl_temp), b);
+            snprintf(b, sizeof(b), "WiFi: %.0f dBm  %s", id(wifi_rssi).state, id(wifi_ip).state.c_str());
+            lv_label_set_text(id(lbl_wifi), b);
+          }
+  # Home Assistant values are applied in batches, not once per message.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (!jc::S().dirty) return;
+          jc::S().dirty = false;
+          jc::refresh();
+  # Night clock: enter after the idle time inside the window, leave at its end.
+  - interval: 5s
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          bool in = false;
+          const int from = id(night_from), to = id(night_to);
+          if (id(night_on) && t.is_valid() && from != to)
+            in = from < to ? (t.hour >= from && t.hour < to) : (t.hour >= from || t.hour < to);
+          if (id(night_active)) {
+            if ((!in && !id(night_preview)) || lv_screen_active() != id(night_page)->obj)
+              id(night_wake).execute();
+            return;
+          }
+          if (in && lv_display_get_inactive_time(lv_display_get_default()) >= id(night_idle) * 60000UL &&
+              lv_screen_active() != id(boot_page)->obj && !(jc::S().busy && jc::S().busy()))
+            id(night_enter).execute();
+  # Landscape is a shared wall panel: go back home after a while. Portrait is a
+  # personal device and stays where it was left.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return ${idle_return_seconds} > 0 && id(ui_mode) == "dashboard" && !id(night_active) &&
+                     lv_screen_active() != id(home_page)->obj && lv_screen_active() != id(boot_page)->obj &&
+                     !(jc::S().stay && jc::S().stay()) &&
+                     lv_display_get_inactive_time(lv_display_get_default()) >= ${idle_return_seconds} * 1000UL;
+          then:
+            - script.execute: goto_home
+
+script:
+  - id: goto_home
+    then:
+      - script.execute: apply_gamma
+      - lambda: 'for (auto &f : jc::S().on_home) f();'
+      - if:
+          condition:
+            lambda: 'return id(ui_mode) == "dashboard";'
+          then:
+            - lvgl.display.set_rotation: 270
+          else:
+            - lvgl.display.set_rotation: 0
+      - lambda: |-
+          jc::S().landscape = id(ui_mode) == "dashboard";
+          jc::home_build(id(home_page)->obj);
+      - lvgl.page.show: home_page
+  # Persisted; survives reboot and OTA.
+  - id: set_ui_mode
+    parameters:
+      mode: std::string
+    then:
+      - globals.set:
+          id: ui_mode
+          value: !lambda 'return mode;'
+      - script.execute: goto_home
+  - id: apps_open
+    then:
+      - lvgl.page.show: apps_page
+  - id: smart_open
+    then:
+      - lvgl.page.show: smart_page
+  - id: settings_open
+    then:
+      - lvgl.page.show: settings_page
+
+  # Popup used by incoming messages and warnings.
+  - id: popup
+    parameters:
+      msg: std::string
+    then:
+      - lambda: |-
+          lv_label_set_text(id(lbl_popup), msg.c_str());
+          lv_obj_set_style_text_font(id(lbl_popup), msg.size() <= 12 ? jc::S().f.xl : jc::S().f.med, LV_PART_MAIN);
+      - lvgl.widget.show: popup_scrim
+      - lvgl.widget.show: popup_dialog
+      - script.execute: popup_timeout
+      - script.execute: {id: beep, count: 2}
+  - id: popup_timeout
+    mode: restart
+    then:
+      - delay: 60s
+      - lvgl.widget.hide: popup_dialog
+      - lvgl.widget.hide: popup_scrim
+  - id: popup_close
+    then:
+      - script.stop: popup_timeout
+      - lvgl.widget.hide: popup_dialog
+      - lvgl.widget.hide: popup_scrim
+      - lambda: 'if (jc::S().notify_clear) jc::S().notify_clear();'
+  # Adds to the message history, if features/messages.yaml is installed.
+  - id: notify
+    parameters:
+      msg: std::string
+    then:
+      - lambda: 'if (jc::S().notify) jc::S().notify(msg);'
+
+  # Shown around blocking network requests; the timeout is only a safety net.
+  - id: hide_loading_delayed
+    mode: restart
+    then:
+      - delay: 12s
+      - lvgl.widget.hide: loading_dialog
+
+  # --- night clock ---
+  - id: night_refresh
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          char b[24];
+          snprintf(b, sizeof(b), "%02d:%02d", t.hour, t.minute);
+          lv_label_set_text(id(lbl_night_time), b);
+          lv_label_set_text(id(lbl_night_date), jc::S().date.c_str());
+  - id: night_enter
+    then:
+      - lambda: |-
+          const float now = id(backlight).remote_values.get_brightness();
+          if (now > id(night_pct) / 100.0f + 0.005f) id(bl_day) = now;
+          id(night_active) = true;
+          // leaving the current page: e.g. release the vacuum remote control
+          for (auto &f : jc::S().on_home) f();
+      - script.execute: night_refresh
+      - lvgl.widget.hide: quick_settings_panel
+      - lvgl.page.show: night_page
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda 'return id(night_pct) / 100.0f;'
+  # Also called by incoming messages and alarms. No effect when not dimmed.
+  - id: night_wake
+    then:
+      - if:
+          condition:
+            lambda: 'return id(night_active);'
+          then:
+            - lambda: |-
+                id(night_active) = false;
+                id(night_preview) = false;
+                lv_display_trigger_activity(lv_display_get_default());
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda 'return id(bl_day);'
+            - script.execute: goto_home
+  - id: night_cfg_show
+    then:
+      - lambda: |-
+          char b[12];
+          snprintf(b, sizeof(b), "%02d:00", id(night_from));
+          lv_label_set_text(id(lbl_night_from), b);
+          snprintf(b, sizeof(b), "%02d:00", id(night_to));
+          lv_label_set_text(id(lbl_night_to), b);
+          snprintf(b, sizeof(b), "%d min", id(night_idle));
+          lv_label_set_text(id(lbl_night_idle), b);
+          snprintf(b, sizeof(b), "%d %%", id(night_pct));
+          lv_label_set_text(id(lbl_night_pct), b);
+          if (id(night_on)) lv_obj_add_state(id(sw_night), LV_STATE_CHECKED);
+          else lv_obj_remove_state(id(sw_night), LV_STATE_CHECKED);
+  - id: night_step
+    parameters:
+      what: int
+      dir: int
+    then:
+      - lambda: |-
+          if (what == 0) id(night_from) = (id(night_from) + dir + 24) % 24;
+          if (what == 1) id(night_to) = (id(night_to) + dir + 24) % 24;
+          if (what == 2) id(night_idle) = clamp(id(night_idle) + dir, 1, 30);
+          if (what == 3) id(night_pct) = clamp(id(night_pct) + 2 * dir, 6, 50);
+      - script.execute: night_cfg_show
+
+font:
+  - file: ${mdi_font}
+    id: f_icon
+    size: 32
+    glyphs: ${icon_glyphs}
+  - file: ${mdi_font}
+    id: f_icon_s
+    size: 22
+    glyphs: ${icon_glyphs}
+  - file: "gfonts://Roboto"
+    id: f_big
+    size: 64
+    glyphs: "0123456789:-."
+  - file: "gfonts://Roboto"
+    id: f_xl
+    size: 40
+    glyphs: "${text_glyphs}${font_extra_glyphs}"
+  - file: "gfonts://Roboto"
+    id: f_status
+    size: 26
+    glyphs: "${text_glyphs}${font_extra_glyphs}"
+  - file: "gfonts://Roboto"
+    id: f_med
+    size: 20
+    glyphs: "${text_glyphs}${font_extra_glyphs}"
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 16
+    glyphs: "${text_glyphs}${font_extra_glyphs}"
+  - file: "gfonts://Roboto"
+    id: f_tiny
+    size: 12
+    glyphs: "${text_glyphs}${font_extra_glyphs}"
+
+lvgl:
+  theme:
+    button:
+      radius: 16
+      shadow_width: 0
+      border_width: 0
+    switch:
+      bg_color: 0x3A3A3A
+  style_definitions:
+    - id: st_back
+      bg_color: 0x2A2A2A
+      border_width: 0
+      shadow_width: 0
+      pad_all: 0
+      radius: 15
+  pages:
+    # First page = shown at power-on while Wi-Fi connects. The colour strip and
+    # the accented line double as a display and font self-test.
+    - id: boot_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, y: 16, text_font: f_med, text_color: 0xFFFFFF, text: "JadivClock"}
+        - label: {align: TOP_MID, y: 44, text_font: f_small, text_color: 0xD6DAE3, text: "by JapySoft"}
+        - obj: {align: TOP_MID, x: -130, y: 74, width: 44, height: 36, bg_color: 0xFF0000, radius: 4, border_width: 0}
+        - obj: {align: TOP_MID, x: -78, y: 74, width: 44, height: 36, bg_color: 0x00FF00, radius: 4, border_width: 0}
+        - obj: {align: TOP_MID, x: -26, y: 74, width: 44, height: 36, bg_color: 0x0000FF, radius: 4, border_width: 0}
+        - obj: {align: TOP_MID, x: 26, y: 74, width: 44, height: 36, bg_color: 0xFFFF00, radius: 4, border_width: 0}
+        - obj: {align: TOP_MID, x: 78, y: 74, width: 44, height: 36, bg_color: 0x00FFFF, radius: 4, border_width: 0}
+        - obj: {align: TOP_MID, x: 130, y: 74, width: 44, height: 36, bg_color: 0xFF00FF, radius: 4, border_width: 0}
+        - label: {align: TOP_MID, y: 126, text_font: f_big, text_color: 0xFFFFFF, text: "12:34"}
+        - label: {align: TOP_MID, y: 206, text_font: f_small, text_color: 0xD6DAE3, text: "Žltý kôň, Łódź, Ærø, niño"}
+        - label: {align: BOTTOM_MID, y: -14, text_font: f_small, text_color: 0xD6DAE3, text: "Connecting to Wi-Fi..."}
+    # Built by jc::home_build() for the current orientation.
+    - id: home_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_swipe_down:
+        - if:
+            condition:
+              lambda: 'return id(ui_mode) != "dashboard";'
+            then:
+              - lvgl.widget.show: quick_settings_panel
+      on_swipe_left:
+        - lvgl.page.show: apps_page
+      widgets: []
+    - id: apps_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_swipe_right:
+        - script.execute: goto_home
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 48;
+            lv_obj_set_size(id(apps_box), W, H);
+            jc::apps_build(id(apps_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Apps"}
+        - obj: {id: apps_box, x: 0, y: 48, width: 320, height: 432, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    # Thermometers, sliders and the map (whichever are installed).
+    - id: smart_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 46;
+            lv_obj_set_size(id(smart_box), W, H);
+            jc::smart_build(id(smart_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Smart"}
+        - obj: {id: smart_box, x: 0, y: 46, width: 320, height: 434, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: settings_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, y: 10, text_font: f_med, text_color: 0xFFFFFF, text: "Settings"}
+        - label: {align: TOP_MID, y: 46, text_font: f_small, text_color: 0xD6DAE3, text: "Backlight"}
+        - slider:
+            id: brightness_slider
+            align: TOP_MID
+            y: 68
+            width: 92%
+            height: 34
+            radius: 12
+            bg_color: 0x2A2A2A
+            bg_opa: COVER
+            pad_all: 0
+            indicator: {bg_color: 0xF5A623, radius: 12}
+            knob: {bg_opa: TRANSP, shadow_width: 0}
+            min_value: 10
+            max_value: 100
+            value: 100
+            on_value:
+              then:
+                - light.turn_on:
+                    id: backlight
+                    brightness: !lambda 'return x / 100.0f;'
+        - label: {id: lbl_temp, align: TOP_MID, y: 110, text_font: f_small, text_color: 0x7DD3FC, text: "CPU: -- °C"}
+        - label: {id: lbl_wifi, align: TOP_MID, y: 130, text_font: f_small, text_color: 0xD6DAE3, text: "WiFi: --"}
+        - label: {align: TOP_LEFT, x: 20, y: 162, text_font: f_small, text_color: 0xFFFFFF, text: "Buzzer"}
+        - switch:
+            id: buzzer_switch
+            align: TOP_RIGHT
+            x: -20
+            y: 156
+            state:
+              checked: true
+            on_value:
+              then:
+                - lambda: 'id(buzzer_muted) = !x;'
+        - button:
+            align: TOP_MID
+            y: 196
+            width: 280
+            height: 40
+            bg_color: 0x2A2A2A
+            radius: 14
+            widgets:
+              - label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Test buzzer"}
+            # Deliberately ignores the mute switch.
+            on_click:
+              - repeat:
+                  count: 3
+                  then:
+                    - output.set_level: {id: buzzer_pwm, level: 98%}
+                    - delay: 100ms
+                    - output.turn_off: buzzer_pwm
+                    - delay: 100ms
+        - button:
+            align: BOTTOM_MID
+            x: -76
+            y: -14
+            width: 146
+            height: 56
+            bg_color: 0x2A2A2A
+            radius: 16
+            widgets:
+              - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Night clock"}
+            on_click:
+              - script.execute: night_cfg_show
+              - lvgl.page.show: night_set_page
+        - button:
+            align: BOTTOM_MID
+            x: 76
+            y: -14
+            width: 146
+            height: 56
+            bg_color: 0x0EA5E9
+            radius: 16
+            widgets:
+              - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Rotate"}
+            on_click:
+              - script.execute:
+                  id: set_ui_mode
+                  mode: !lambda 'return id(ui_mode) == "dashboard" ? std::string("phone") : std::string("dashboard");'
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+    - id: night_set_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - label: {align: TOP_MID, y: 10, text_font: f_med, text_color: 0xFFFFFF, text: "Night clock"}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{lvgl.page.show: settings_page}]}
+        - label: {align: TOP_MID, x: -60, y: 48, text_font: f_med, text_color: 0xFFFFFF, text: "Enabled"}
+        - switch:
+            id: sw_night
+            align: TOP_MID
+            x: 60
+            y: 44
+            on_value:
+              then:
+                - lambda: 'id(night_on) = x;'
+        - label: {align: TOP_MID, x: -110, y: 88, text_font: f_med, text_color: 0xD6DAE3, text: "From"}
+        - label: {id: lbl_night_from, align: TOP_MID, x: 45, y: 88, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - button: {align: TOP_MID, x: -25, y: 80, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: night_step, what: 0, dir: -1}}]}
+        - button: {align: TOP_MID, x: 115, y: 80, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: night_step, what: 0, dir: 1}}]}
+        - label: {align: TOP_MID, x: -110, y: 130, text_font: f_med, text_color: 0xD6DAE3, text: "To"}
+        - label: {id: lbl_night_to, align: TOP_MID, x: 45, y: 130, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - button: {align: TOP_MID, x: -25, y: 122, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: night_step, what: 1, dir: -1}}]}
+        - button: {align: TOP_MID, x: 115, y: 122, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: night_step, what: 1, dir: 1}}]}
+        - label: {align: TOP_MID, x: -110, y: 172, text_font: f_small, text_color: 0xD6DAE3, text: "Idle"}
+        - label: {id: lbl_night_idle, align: TOP_MID, x: 45, y: 172, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - button: {align: TOP_MID, x: -25, y: 164, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: night_step, what: 2, dir: -1}}]}
+        - button: {align: TOP_MID, x: 115, y: 164, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: night_step, what: 2, dir: 1}}]}
+        - label: {align: TOP_MID, x: -110, y: 214, text_font: f_med, text_color: 0xD6DAE3, text: "Dim"}
+        - label: {id: lbl_night_pct, align: TOP_MID, x: 45, y: 214, text_font: f_med, text_color: 0xFFD166, text: ""}
+        - button: {align: TOP_MID, x: -25, y: 206, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "-"}}], on_click: [{script.execute: {id: night_step, what: 3, dir: -1}}]}
+        - button: {align: TOP_MID, x: 115, y: 206, width: 56, height: 36, bg_color: 0x2A2A2A, widgets: [{label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "+"}}], on_click: [{script.execute: {id: night_step, what: 3, dir: 1}}]}
+        - button:
+            align: BOTTOM_MID
+            y: -14
+            width: 200
+            height: 46
+            bg_color: 0x0EA5E9
+            radius: 16
+            widgets:
+              - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Try it"}
+            on_click:
+              - globals.set: {id: night_preview, value: 'true'}
+              - script.execute: night_enter
+    # Black screen with a dim clock. Any tap wakes it.
+    - id: night_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      widgets:
+        - button:
+            align: CENTER
+            width: 100%
+            height: 100%
+            radius: 0
+            bg_color: 0x000000
+            border_width: 0
+            shadow_width: 0
+            pressed: {bg_color: 0x000000}
+            widgets:
+              - label: {id: lbl_night_time, align: CENTER, y: -14, text_font: f_big, text_color: 0xD6DAE3, text: "--:--"}
+              - label: {id: lbl_night_date, align: CENTER, y: 38, text_font: f_med, text_color: 0x4B5563, text: ""}
+            on_click:
+              - script.execute: night_wake
+    # Never shown. The pages are built in C++, and ESPHome only compiles the
+    # LVGL widget types that appear in YAML.
+    - id: helper_page
+      skip: true
+      widgets:
+        - button: {width: 10, height: 10}
+        - label: {text: ""}
+        - obj: {width: 10, height: 10}
+        - slider: {width: 10, height: 10, min_value: 0, max_value: 100, value: 0}
+        - bar: {width: 10, height: 10, min_value: 0, max_value: 100, value: 0}
+        - line: {points: ["0, 0", "1, 1"]}
+        - switch: {}
+
+  top_layer:
+    widgets:
+      # Full-screen layer behind the popup: a tap anywhere closes both.
+      - obj:
+          id: popup_scrim
+          hidden: true
+          align: TOP_LEFT
+          width: 100%
+          height: 100%
+          bg_opa: TRANSP
+          border_width: 0
+          radius: 0
+          scrollable: false
+          on_click:
+            - script.execute: popup_close
+      - obj:
+          id: popup_dialog
+          hidden: true
+          align: CENTER
+          width: 300
+          height: 180
+          bg_color: 0x2A2410
+          radius: 16
+          border_color: 0xF59E0B
+          border_width: 2
+          scrollable: false
+          widgets:
+            - label: {id: lbl_popup, align: CENTER, width: 260, long_mode: WRAP, text_align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: ""}
+          on_click:
+            - script.execute: popup_close
+      - obj:
+          id: loading_dialog
+          hidden: true
+          align: CENTER
+          width: 200
+          height: 80
+          bg_color: 0x1F2430
+          radius: 12
+          border_color: 0x3B4252
+          border_width: 2
+          scrollable: false
+          widgets:
+            - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Please wait..."}
+      # Swipe down on the portrait home screen.
+      - obj:
+          id: quick_settings_panel
+          hidden: true
+          align: TOP_MID
+          pad_all: 0
+          y: 0
+          width: 320
+          height: 190
+          bg_color: 0x1F2430
+          radius: 0
+          scrollable: false
+          border_width: 0
+          widgets:
+            - label: {align: TOP_MID, y: 10, text_font: f_small, text_color: 0xD6DAE3, text: "Quick settings"}
+            - label: {align: TOP_LEFT, x: 14, y: 38, text_font: f_small, text_color: 0xFFFFFF, text: "Backlight"}
+            - slider:
+                id: brightness_slider_qs
+                align: TOP_MID
+                y: 64
+                width: 260
+                height: 18
+                min_value: 10
+                max_value: 100
+                value: 100
+                on_value:
+                  then:
+                    - light.turn_on:
+                        id: backlight
+                        brightness: !lambda 'return x / 100.0f;'
+            - button:
+                align: TOP_LEFT
+                x: 14
+                y: 104
+                width: 140
+                height: 44
+                bg_color: 0x2A2A2A
+                radius: 14
+                widgets:
+                  - label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Settings"}
+                on_click:
+                  - lvgl.widget.hide: quick_settings_panel
+                  - lvgl.page.show: settings_page
+            - button:
+                align: TOP_RIGHT
+                x: -14
+                y: 104
+                width: 140
+                height: 44
+                bg_color: 0x4B5563
+                radius: 14
+                widgets:
+                  - label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Close"}
+                on_click:
+                  - lvgl.widget.hide: quick_settings_panel

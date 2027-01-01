@@ -1,0 +1,237 @@
+# Send a free text, or a question with a 60 second wait for the answer, to
+# another panel (or anything listening to a Home Assistant text entity).
+#
+#   bc_target_name                  shown in the UI
+#   bc_target_broadcast_entity      where a broadcast is written
+#   bc_target_question_entity       where a question is written
+#   bc_target_answer_entity         where the answer is read from
+#   bc_broadcast_domain / bc_question_domain
+#                                   `text` (another panel) or `input_text`
+#
+# The answering side sets the answer entity to "waiting" when the question
+# arrives, then to the real answer. The on-screen keyboard is ASCII only.
+substitutions:
+  bc_target_name: "Other panel"
+  bc_target_broadcast_entity: text.other_panel_broadcast
+  bc_target_question_entity: text.other_panel_question
+  bc_target_answer_entity: text.other_panel_question_answer
+  bc_broadcast_domain: text
+  bc_question_domain: text
+
+globals:
+  - id: bc_mode
+    type: std::string
+    initial_value: '"broadcast"'
+  - id: bc_typed_text
+    type: std::string
+    initial_value: '""'
+  # only an answer to a question sent from this panel is shown
+  - id: bc_awaiting_answer
+    type: bool
+    initial_value: 'false'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            jc::add_app("send", "Send", "\U000F048A", 0x38BDF8, 0x10283F, 90,
+                        []() { id(bc_open).execute(); });
+
+text_sensor:
+  - platform: homeassistant
+    id: bc_question_answer
+    entity_id: ${bc_target_answer_entity}
+    internal: true
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(bc_awaiting_answer);'
+            then:
+              - if:
+                  condition:
+                    lambda: 'return x == std::string("waiting") || x.empty();'
+                  then:
+                    - lvgl.label.update: {id: lbl_bc_answer, text: "Question sent.\nWaiting for the answer..."}
+                    - lvgl.widget.show: bc_answer_dlg
+                    - script.execute: bc_answer_timeout
+                  else:
+                    - globals.set: {id: bc_awaiting_answer, value: 'false'}
+                    - script.stop: bc_answer_timeout
+                    - script.execute: night_wake
+                    - lvgl.label.update:
+                        id: lbl_bc_answer
+                        text: !lambda 'return std::string("Answer from ${bc_target_name}:\n") + x;'
+                    - lvgl.widget.show: bc_answer_dlg
+                    - script.execute: {id: beep, count: 2}
+                    - script.execute: {id: notify, msg: !lambda 'return std::string("${bc_target_name}: ") + x;'}
+                    - script.execute: bc_hide_answer_delayed
+
+script:
+  - id: bc_open
+    then:
+      - lvgl.widget.show: bc_mode_dlg
+  - id: bc_compose
+    parameters:
+      mode: std::string
+    then:
+      - lambda: |-
+          id(bc_mode) = mode;
+          lv_label_set_text(id(lbl_bc_dest), ((mode == "question" ? "Question -> " : "Broadcast -> ") + std::string("${bc_target_name}")).c_str());
+          id(bc_typed_text) = "";
+          lv_textarea_set_text(id(ta_bc), "");
+      - lvgl.widget.hide: bc_mode_dlg
+      - lvgl.page.show: bc_send_page
+  # The composer is cleared only once Home Assistant accepted the action.
+  - id: bc_send
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(bc_typed_text).empty();'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(bc_mode) == std::string("question");'
+                then:
+                  - homeassistant.action:
+                      action: ${bc_question_domain}.set_value
+                      data:
+                        entity_id: ${bc_target_question_entity}
+                        value: !lambda 'return id(bc_typed_text);'
+                      on_success:
+                        - globals.set: {id: bc_awaiting_answer, value: 'true'}
+                        - lvgl.label.update: {id: lbl_bc_answer, text: "Question sent.\nWaiting for the answer..."}
+                        - lvgl.widget.show: bc_answer_dlg
+                        - script.execute: bc_answer_timeout
+                        - script.execute: bc_finish_send
+                      on_error:
+                        - script.execute: bc_send_failed
+                else:
+                  - homeassistant.action:
+                      action: ${bc_broadcast_domain}.set_value
+                      data:
+                        entity_id: ${bc_target_broadcast_entity}
+                        value: !lambda 'return id(bc_typed_text);'
+                      on_success:
+                        - script.execute: bc_finish_send
+                      on_error:
+                        - script.execute: bc_send_failed
+          else:
+            - script.execute: bc_finish_send
+  - id: bc_finish_send
+    then:
+      - lvgl.textarea.update: {id: ta_bc, text: ""}
+      - globals.set: {id: bc_typed_text, value: '""'}
+      - script.execute: goto_home
+  - id: bc_send_failed
+    then:
+      - lvgl.label.update: {id: lbl_bc_dest, text: "Send failed - check Home Assistant"}
+      - script.execute: {id: beep, count: 1}
+  - id: bc_answer_timeout
+    mode: restart
+    then:
+      - delay: 60s
+      - if:
+          condition:
+            lambda: 'return id(bc_awaiting_answer);'
+          then:
+            - globals.set: {id: bc_awaiting_answer, value: 'false'}
+            - lvgl.label.update: {id: lbl_bc_answer, text: "No answer (60s)."}
+            - script.execute: bc_hide_answer_delayed
+  - id: bc_hide_answer_delayed
+    mode: restart
+    then:
+      - delay: 20s
+      - lvgl.widget.hide: bc_answer_dlg
+
+lvgl:
+  pages:
+    - id: bc_send_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_set_width(id(ta_bc), land ? 460 : 308);
+            lv_obj_set_size(id(kb_bc)->obj, land ? 476 : 316, land ? 202 : 264);
+      widgets:
+        - label: {id: lbl_bc_dest, align: TOP_MID, y: 4, width: 300, long_mode: DOT, text_align: CENTER, text_font: f_small, text_color: 0xD6DAE3, text: ""}
+        - textarea:
+            id: ta_bc
+            text_font: f_med
+            bg_color: 0x1A1A1A
+            text_color: 0xFFFFFF
+            border_width: 0
+            radius: 12
+            align: TOP_MID
+            y: 26
+            width: 308
+            height: 40
+            one_line: true
+            max_length: 120
+            placeholder_text: "Type a message..."
+            on_value:
+              then:
+                - globals.set: {id: bc_typed_text, value: !lambda 'return text;'}
+        - keyboard: {id: kb_bc, align: TOP_MID, y: 70, width: 316, height: 264, mode: TEXT_LOWER, textarea: ta_bc, bg_color: 0x000000, border_width: 0, pad_all: 2, items: {bg_color: 0x2A2A2A, text_color: 0xFFFFFF, radius: 8, border_width: 0, shadow_width: 0}}
+        - button:
+            align: BOTTOM_LEFT
+            x: 8
+            y: -4
+            width: 146
+            height: 40
+            bg_color: 0x4B5563
+            radius: 14
+            widgets:
+              - label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Cancel"}
+            on_click:
+              - globals.set: {id: bc_typed_text, value: '""'}
+              - script.execute: bc_finish_send
+        - button:
+            align: BOTTOM_RIGHT
+            x: -8
+            y: -4
+            width: 146
+            height: 40
+            bg_color: 0x16A34A
+            radius: 14
+            widgets:
+              - label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Send"}
+            on_click:
+              - script.execute: bc_send
+  top_layer:
+    widgets:
+      - obj:
+          id: bc_mode_dlg
+          hidden: true
+          align: CENTER
+          width: 300
+          height: 196
+          bg_color: 0x1F2430
+          radius: 16
+          border_color: 0x6B7280
+          border_width: 2
+          scrollable: false
+          pad_all: 0
+          widgets:
+            - label: {align: TOP_MID, y: 14, width: 270, long_mode: DOT, text_align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Send to ${bc_target_name}"}
+            - button: {align: TOP_MID, y: 48, width: 260, height: 40, bg_color: 0xF59E0B, radius: 14, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Broadcast"}}], on_click: [{script.execute: {id: bc_compose, mode: "broadcast"}}]}
+            - button: {align: TOP_MID, y: 96, width: 260, height: 40, bg_color: 0x0EA5E9, radius: 14, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Question"}}], on_click: [{script.execute: {id: bc_compose, mode: "question"}}]}
+            - button: {align: BOTTOM_MID, y: -10, width: 120, height: 34, bg_color: 0x4B5563, radius: 14, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Cancel"}}], on_click: [{lvgl.widget.hide: bc_mode_dlg}]}
+      - obj:
+          id: bc_answer_dlg
+          hidden: true
+          align: CENTER
+          width: 300
+          height: 180
+          bg_color: 0x10241E
+          radius: 16
+          border_color: 0x16A34A
+          border_width: 2
+          scrollable: false
+          widgets:
+            - label: {id: lbl_bc_answer, align: CENTER, width: 264, long_mode: WRAP, text_align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: ""}
+          on_click:
+            - lvgl.widget.hide: bc_answer_dlg

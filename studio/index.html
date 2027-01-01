@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src data:">
+  <title>JadivClock Studio</title>
+  <link rel="stylesheet" href="assets/fonts.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>JadivClock <span>Studio</span></h1>
+    <p>Design your panel, download the ESPHome YAML. Everything stays in your browser.</p>
+    <div class="actions">
+      <select id="preset" aria-label="Start from an example">
+        <option value="">Start from…</option>
+        <option value="empty">Empty</option>
+        <option value="minimal">Minimal example</option>
+        <option value="full">Full example</option>
+      </select>
+      <button type="button" id="open-file">Open…</button>
+      <button type="button" id="save-settings">Save settings</button>
+      <input type="file" id="file" accept=".json,.yaml,.yml" hidden>
+    </div>
+  </header>
+
+  <main>
+    <form id="form" novalidate></form>
+
+    <div class="right">
+      <section class="preview">
+        <div class="bar">
+          <label>Page <select id="page"></select></label>
+          <fieldset>
+            <label><input type="radio" name="orientation" value="both" checked> Both</label>
+            <label><input type="radio" name="orientation" value="land"> 480×320</label>
+            <label><input type="radio" name="orientation" value="port"> 320×480</label>
+          </fieldset>
+        </div>
+        <div id="frames">
+          <figure id="frame-land"><div class="device"><div class="fit-box"><div class="screen"></div></div></div><figcaption>Landscape</figcaption></figure>
+          <figure id="frame-port"><div class="device"><div class="fit-box"><div class="screen"></div></div></div><figcaption>Portrait (phone)</figcaption></figure>
+        </div>
+        <p class="note">Sample values. Click cards and buttons to move between pages.</p>
+      </section>
+
+      <section class="export card">
+        <h2>Export</h2>
+        <ul id="errors" hidden></ul>
+        <div class="actions">
+          <button type="button" id="download-yaml" class="primary">Download YAML</button>
+          <button type="button" id="copy-yaml">Copy YAML</button>
+        </div>
+        <label class="field ref"><span>Firmware release (git tag the YAML is pinned to)</span>
+          <input type="text" id="ref" spellcheck="false" autocomplete="off"></label>
+        <p class="blurb">Put your secrets into <code>secrets.yaml</code> next to the downloaded file (never into
+          the YAML itself):</p>
+        <pre id="secrets"></pre>
+        <details>
+          <summary>Show YAML</summary>
+          <pre id="yaml"></pre>
+        </details>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <a href="https://github.com/jan-tdy/jadivclock" rel="noreferrer">jan-tdy/jadivclock</a> · MIT ·
+    Icons: Material Design Icons · Font: Roboto
+  </footer>
+
+  <script src="assets/icons.js"></script>
+  <script src="js/model.js"></script>
+  <script src="js/yaml.js"></script>
+  <script src="js/presets.js"></script>
+  <script src="js/preview.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

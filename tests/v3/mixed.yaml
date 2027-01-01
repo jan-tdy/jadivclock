@@ -1,0 +1,36 @@
+# Uneven numbers of things: one light without colour temperature, five
+# thermometers, five home cards in landscape, three codes, no optional extras.
+substitutions:
+  name: jc-mixed
+  jc_components: ../../components
+  ui_default_mode: phone
+  jc_lights:
+    - {name: "Desk", entity: light.desk, color_temp: false}
+  jc_thermometers:
+    - {name: "Garden", temperature: sensor.garden_temperature, outdoor: true}
+    - {name: "Bedroom", temperature: sensor.bedroom_temperature, humidity: sensor.bedroom_humidity}
+    - {name: "Kids", temperature: sensor.kids_temperature}
+    - {name: "Bathroom", temperature: sensor.bathroom_temperature, humidity: sensor.bathroom_humidity}
+    - {name: "Cellar", temperature: sensor.cellar_temperature}
+  jc_players:
+    - {name: "Speaker", entity: media_player.speaker}
+  jc_stations:
+    - {name: "Radio One", url: "https://example.invalid/one.mp3"}
+    - {name: "Radio Two", url: "https://example.invalid/two.mp3"}
+    - {name: "Radio Three", url: "https://example.invalid/three.mp3"}
+  jc_codes:
+    - {label: "Coffee", entity: script.coffee}
+    - {label: "Lunch", entity: button.lunch}
+    - {label: "Bye", entity: automation.bye}
+  vacuum_entity: vacuum.robot
+  jc_home_landscape: ["light:1", "temp:1", "temp:2", "vacuum", "app:codes", "light:7", "calendar"]
+  jc_home_portrait: ["temp:1", "light:1", "app:radio"]
+
+packages:
+  core: !include ../../packages/v3/core.yaml
+  hw: !include ../../packages/v3/hw/crowpanel_35.yaml
+  lights: !include ../../packages/v3/features/lights.yaml
+  thermometers: !include ../../packages/v3/features/thermometers.yaml
+  vacuum: !include ../../packages/v3/features/vacuum.yaml
+  radio: !include ../../packages/v3/features/radio.yaml
+  codes: !include ../../packages/v3/features/codes.yaml

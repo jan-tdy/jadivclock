@@ -1,0 +1,157 @@
+# Thermometers: home screen cards, cards with a trend arrow and a small curve on
+# the Smart page, and a 24 hour graph.
+#
+#   jc_thermometers:                 # up to 6
+#     - {name: "Outside", temperature: sensor.outdoor_temperature,
+#        humidity: sensor.outdoor_humidity, outdoor: true}
+#     - {name: "Office", temperature: sensor.office_temperature}
+#
+# `humidity` is optional. The `outdoor` one is also shown in the home header.
+# History comes from Home Assistant's recorder (allow the device to perform
+# actions in the ESPHome integration); until then the panel draws what it has
+# measured itself since boot.
+substitutions:
+  jc_thermometers: []
+
+globals:
+  # true once Home Assistant delivered history
+  - id: hist_ha
+    type: bool
+    initial_value: 'false'
+  - id: hist_ms
+    type: uint32_t
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            <% for t in jc_thermometers %>
+            jc::add_thermo(${ t.name | tojson }, ${ t.temperature | tojson }, ${ t.get("humidity", "") | tojson }, ${ "true" if t.get("outdoor", False) else "false" });
+            <% endfor %>
+            auto &s = jc::S();
+            if (s.thermos.empty()) return;
+            s.graph_open = [](int i) { id(graph_open).execute(i); };
+            jc::add_app("smart", "Smart", "\U000F07D1", 0x2DD4BF, 0x10332F, 20,
+                        []() { id(smart_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            for (int i = 0; i < (int) jc::S().thermos.size(); i++) {
+              const jc::Thermo &t = jc::S().thermos[i];
+              api->subscribe_home_assistant_state(t.temperature, nullptr, [i](esphome::StringRef v) {
+                jc::Thermo &t = jc::S().thermos[i];
+                t.temp = jc::to_float(v.str());
+                // the trend arrow compares with the value of about an hour ago
+                if (std::isnan(t.trend_ref)) t.trend_ref = t.temp;
+                jc::S().dirty = true;
+              });
+              if (t.humidity[0])
+                api->subscribe_home_assistant_state(t.humidity, nullptr, [i](esphome::StringRef v) {
+                  jc::S().thermos[i].hum = jc::to_float(v.str());
+                  jc::S().dirty = true;
+                });
+            }
+
+interval:
+  - interval: 60s
+    startup_delay: 20s
+    then:
+      - if:
+          condition:
+            lambda: 'return !jc::S().thermos.empty() && id(sntp_time).now().is_valid() && (!id(hist_ha) || millis() - id(hist_ms) >= 600000UL);'
+          then:
+            - script.execute: hist_fetch
+  - interval: 1800s
+    startup_delay: 60s
+    then:
+      - lambda: |-
+          // own measurements, used only until Home Assistant answers with history
+          if (id(hist_ha)) return;
+          for (auto &t : jc::S().thermos) {
+            if (std::isnan(t.temp)) continue;
+            t.history.push_back(t.temp);
+            if ((int) t.history.size() > jc::HISTORY) t.history.erase(t.history.begin());
+          }
+          jc::S().dirty = true;
+  - interval: 3600s
+    then:
+      - lambda: 'for (auto &t : jc::S().thermos) if (!std::isnan(t.temp)) t.trend_ref = t.temp;'
+
+script:
+  # 24 h of all thermometers in one call, one value per half hour.
+  - id: hist_fetch
+    then:
+      - homeassistant.action:
+          action: recorder.get_statistics
+          data:
+            period: "5minute"
+            types: "mean"
+            start_time: !lambda |-
+              auto t = ESPTime::from_epoch_local(id(sntp_time).now().timestamp - 86400);
+              char b[24];
+              snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:00", t.year, t.month, t.day_of_month, t.hour, t.minute);
+              return std::string(b);
+          data_template:
+            statistic_ids: >-
+              {{ [<% for t in jc_thermometers %>"${ t.temperature }", <% endfor %>] }}
+          capture_response: true
+          # every sixth 5 minute value, counted back from the newest
+          response_template: >-
+            {% set s = response["statistics"] %}{{ [<% for t in jc_thermometers %>(s.get("${ t.temperature }", []) | map(attribute="mean") | list)[::-1][::6][::-1], <% endfor %>] | to_json }}
+          on_success:
+            - lambda: |-
+                JsonVariantConst r = response["response"];
+                JsonDocument tmp;
+                if (r.is<const char *>()) {
+                  tmp = json::parse_json(std::string(r.as<const char *>()));
+                  r = tmp.as<JsonVariantConst>();
+                }
+                if (!r.is<JsonArrayConst>()) return;
+                auto &thermos = jc::S().thermos;
+                int got = 0;
+                for (int k = 0; k < (int) thermos.size(); k++) {
+                  JsonArrayConst a = r[k];
+                  if (a.size() < 2) continue;
+                  thermos[k].history.clear();
+                  for (JsonVariantConst v : a) {
+                    thermos[k].history.push_back(v | NAN);
+                    if ((int) thermos[k].history.size() >= jc::HISTORY) break;
+                  }
+                  got++;
+                }
+                if (got) {
+                  id(hist_ha) = true;
+                  id(hist_ms) = millis();
+                  jc::S().dirty = true;
+                }
+          on_error:
+            - lambda: 'ESP_LOGW("hist", "Home Assistant did not return statistics");'
+
+  - id: graph_open
+    parameters:
+      room: int
+    then:
+      - lambda: 'jc::S().graph_room = room;'
+      - lvgl.page.show: graph_page
+
+lvgl:
+  pages:
+    - id: graph_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 42;
+            lv_obj_set_size(id(graph_box), W, H);
+            jc::graph_build(id(graph_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Temperature"}
+        - obj: {id: graph_box, x: 0, y: 42, width: 320, height: 438, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

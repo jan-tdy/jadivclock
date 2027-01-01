@@ -1,0 +1,277 @@
+# Weather from Open-Meteo (no API key): a week view and a home screen card
+# ("weather").
+#
+#   weather_lat / weather_lon   coordinates
+#   weather_title               page and card title
+substitutions:
+  weather_lat: "52.52"
+  weather_lon: "13.405"
+  weather_title: "Weather"
+
+globals:
+  - id: wx_ok
+    type: bool
+    initial_value: 'false'
+  - id: wx_msg
+    type: std::string
+    initial_value: '""'
+  - id: wx_n
+    type: int
+    initial_value: '0'
+  - id: wx_dow
+    type: int
+    initial_value: '0'
+  # temperature, code, wind, humidity
+  - id: wx_cur
+    type: std::array<float, 4>
+  - id: wx_code
+    type: std::array<float, 7>
+  - id: wx_max
+    type: std::array<float, 7>
+  - id: wx_min
+    type: std::array<float, 7>
+  - id: wx_mm
+    type: std::array<float, 7>
+  - id: wx_pp
+    type: std::array<float, 7>
+  - id: wx_hour
+    type: std::array<float, 168>
+  - id: wx_hours
+    type: int
+    initial_value: '0'
+  - id: wx_tile_ms
+    type: uint32_t
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.has_weather = true;
+            static const char *const title = ${ weather_title | tojson };
+            s.wx_label = title;
+            s.weather_open = []() { id(weather_open).execute(); };
+            jc::add_app("weather", "Weather", "\U000F0595", 0x3FA9F5, 0x17324A, 60,
+                        []() { id(weather_open).execute(); });
+
+interval:
+  # Current conditions for the home card: every 30 minutes, not while someone
+  # is touching the panel (the request blocks for a moment).
+  - interval: 60s
+    startup_delay: 25s
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: |-
+                  bool card = false;
+                  for (const auto &t : jc::home_ui().tiles) card |= t.kind == 4;
+                  return card && (id(wx_tile_ms) == 0 || millis() - id(wx_tile_ms) >= 1800000UL) &&
+                         lv_display_get_inactive_time(lv_display_get_default()) > 15000;
+          then:
+            - script.execute: weather_current
+
+script:
+  - id: weather_open
+    then:
+      - lvgl.page.show: weather_page
+      - script.execute: fetch_weather
+  - id: wx_render
+    then:
+      - lambda: |-
+          if (lv_screen_active() == id(weather_page)->obj)
+            lv_obj_send_event(id(weather_page)->obj, LV_EVENT_SCREEN_LOAD_START, nullptr);
+  - id: weather_current
+    then:
+      - lambda: 'id(wx_tile_ms) = millis() | 1;'
+      - http_request.get:
+          url: "https://api.open-meteo.com/v1/forecast?latitude=${weather_lat}&longitude=${weather_lon}&current=temperature_2m,weather_code"
+          capture_response: true
+          max_response_buffer_size: 2kB
+          on_response:
+            then:
+              - lambda: |-
+                  auto doc = json::parse_json(body);
+                  JsonObject cur = doc["current"];
+                  if (cur.isNull()) return;
+                  jc::S().wx_temp = cur["temperature_2m"] | NAN;
+                  jc::S().wx_code = cur["weather_code"] | -1;
+                  jc::S().dirty = true;
+  - id: fetch_weather
+    then:
+      - lambda: 'id(wx_msg) = "Loading the forecast...";'
+      - script.execute: wx_render
+      - lvgl.widget.show: loading_dialog
+      - script.execute: hide_loading_delayed
+      - delay: 100ms
+      - http_request.get:
+          url: "https://api.open-meteo.com/v1/forecast?latitude=${weather_lat}&longitude=${weather_lon}&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m&hourly=temperature_2m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max&forecast_days=7&timezone=${ timezone | urlencode }"
+          capture_response: true
+          max_response_buffer_size: 16kB
+          on_response:
+            then:
+              - lambda: |-
+                  auto doc = json::parse_json(body);
+                  JsonObject cur = doc["current"], hourly = doc["hourly"], daily = doc["daily"];
+                  if (cur.isNull() || daily.isNull()) {
+                    id(wx_msg) = "Weather not available";
+                    return;
+                  }
+                  id(wx_cur)[0] = cur["temperature_2m"] | 0.0f;
+                  id(wx_cur)[1] = cur["weather_code"] | 0.0f;
+                  id(wx_cur)[2] = cur["wind_speed_10m"] | 0.0f;
+                  id(wx_cur)[3] = cur["relative_humidity_2m"] | 0.0f;
+                  const int n = std::min((int) daily["weather_code"].size(), 7);
+                  for (int i = 0; i < n; i++) {
+                    id(wx_code)[i] = daily["weather_code"][i] | 0.0f;
+                    id(wx_max)[i] = daily["temperature_2m_max"][i] | 0.0f;
+                    id(wx_min)[i] = daily["temperature_2m_min"][i] | 0.0f;
+                    id(wx_mm)[i] = daily["precipitation_sum"][i] | 0.0f;
+                    id(wx_pp)[i] = daily["precipitation_probability_max"][i] | 0.0f;
+                  }
+                  const int h = std::min((int) hourly["temperature_2m"].size(), 168);
+                  for (int i = 0; i < h; i++) id(wx_hour)[i] = hourly["temperature_2m"][i] | 0.0f;
+                  id(wx_hours) = h;
+                  id(wx_n) = n;
+                  id(wx_dow) = id(sntp_time).now().day_of_week - 1;
+                  id(wx_ok) = true;
+                  jc::S().wx_temp = id(wx_cur)[0];
+                  jc::S().wx_code = (int) id(wx_cur)[1];
+                  jc::S().dirty = true;
+              - script.execute: wx_render
+              - lvgl.widget.hide: loading_dialog
+          on_error:
+            then:
+              - lambda: 'id(wx_msg) = "Weather not available (no connection)";'
+              - script.execute: wx_render
+              - lvgl.widget.hide: loading_dialog
+
+lvgl:
+  pages:
+    - id: weather_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            lv_obj_t *box = id(wx_box);
+            lv_obj_clean(box);
+            lv_obj_set_size(box, land ? 480 : 320, land ? 278 : 438);
+            const jc::Fonts &f = jc::S().f;
+            auto txt = [](lv_obj_t *p, const lv_font_t *f, uint32_t col, int x, int y, int w, const char *s) {
+              lv_obj_t *l = jc::label(p, f, col, x, y, s);
+              if (w) {
+                lv_obj_set_width(l, w);
+                lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+              }
+              return l;
+            };
+            auto rect = [](lv_obj_t *p, int x, int y, int w, int h, uint32_t col, int rad) {
+              return jc::box(p, x, y, w, h, col, rad);
+            };
+            if (!id(wx_ok)) {
+              txt(box, f.med, 0xD6DAE3, 0, 90, land ? 480 : 320, id(wx_msg).c_str());
+              return;
+            }
+            static const char *const dni[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            const int n = id(wx_n);
+            char b[64];
+
+            const int W = land ? 468 : 308;
+            lv_obj_t *now = rect(box, 6, 0, W, 66, 0x1A1A1A, 18);
+            const int cc = (int) id(wx_cur)[1];
+            txt(now, f.icon, jc::wx_tint(cc), 12, 16, 0, jc::wx_icon(cc));
+            snprintf(b, sizeof(b), "%.0f°", id(wx_cur)[0]);
+            txt(now, f.xl, 0xFFFFFF, 54, 9, 0, b);
+            txt(now, land ? f.med : f.small, 0xFFFFFF, 134, land ? 9 : 12, 0, jc::wx_text(cc));
+            snprintf(b, sizeof(b), land ? "Wind %.0f km/h  •  humidity %.0f%%" : "%.0f km/h  •  %.0f%%", id(wx_cur)[2], id(wx_cur)[3]);
+            txt(now, f.tiny, 0xB4BAC6, 134, 40, 0, b);
+            if (jc::S().image_open) {
+              lv_obj_t *mg = jc::button(now, W - (land ? 100 : 60), 15, land ? 88 : 50, 36, 0x0EA5E9, 12);
+              jc::centred(mg, f.tiny, 0xFFFFFF, land ? "Meteogram" : "Graph");
+              jc::on_click(mg, [](lv_event_t *) { jc::S().image_open(); });
+            }
+
+            float lo = 100, hi = -100;
+            for (int i = 0; i < n; i++) {
+              if (id(wx_min)[i] < lo) lo = id(wx_min)[i];
+              if (id(wx_max)[i] > hi) hi = id(wx_max)[i];
+            }
+            if (hi - lo < 1) hi = lo + 1;
+
+            if (land) {
+              const int cw = 468 / (n > 0 ? n : 1);
+              for (int i = 0; i < n; i++) {
+                const int x = 6 + i * cw, c = (int) id(wx_code)[i];
+                if (i == 0) rect(box, x, 72, cw - 2, 204, 0x151B22, 14);
+                else rect(box, x - 1, 80, 1, 190, 0x222222, 0);
+                txt(box, f.tiny, i == 0 ? 0xFFFFFF : 0xB4BAC6, x, 76, cw, i == 0 ? "Today" : dni[(id(wx_dow) + i) % 7]);
+                txt(box, f.icon, jc::wx_tint(c), x, 93, cw, jc::wx_icon(c));
+                snprintf(b, sizeof(b), "%.0f°", id(wx_max)[i]);
+                txt(box, f.status, 0xFFFFFF, x, 127, cw, b);
+                snprintf(b, sizeof(b), "%.0f°", id(wx_min)[i]);
+                txt(box, f.med, 0xB4BAC6, x, 210, cw, b);
+                const float mm = id(wx_mm)[i];
+                if (mm >= 0.1f) {
+                  int bh = 2 + (int) (mm * 1.2f);
+                  if (bh > 14) bh = 14;
+                  rect(box, x + 6, 248 - bh, cw - 14, bh, 0x2F86EB, 2);
+                  snprintf(b, sizeof(b), "%.1f mm", mm);
+                  txt(box, f.tiny, 0x7DD3FC, x, 249, cw, b);
+                }
+                snprintf(b, sizeof(b), "%.0f%%", id(wx_pp)[i]);
+                txt(box, f.tiny, 0x8E95A3, x, 262, cw, b);
+              }
+              // hourly temperature running under the columns
+              static lv_point_precise_t pts[168];
+              float hl = 100, hh = -100;
+              const int m = std::min(id(wx_hours), n * 24);
+              for (int i = 0; i < m; i++) {
+                if (id(wx_hour)[i] < hl) hl = id(wx_hour)[i];
+                if (id(wx_hour)[i] > hh) hh = id(wx_hour)[i];
+              }
+              if (hh - hl < 1) hh = hl + 1;
+              for (int i = 0; i < m; i++) {
+                pts[i].x = 6 + (int) (i * cw / 24.0f);
+                pts[i].y = 204 - (int) ((id(wx_hour)[i] - hl) / (hh - hl) * 42);
+              }
+              lv_obj_t *ln = jc::curve(box, 3);
+              lv_obj_set_pos(ln, 0, 0);
+              lv_line_set_points(ln, pts, m);
+            } else {
+              // one row per day: min, a bar placed on the week's range, max, rain
+              for (int i = 0; i < n; i++) {
+                const int y = 74 + i * 52, c = (int) id(wx_code)[i];
+                lv_obj_t *row = rect(box, 6, y, 308, 48, 0x1A1A1A, 14);
+                txt(row, f.med, 0xFFFFFF, 10, 12, 0, dni[(id(wx_dow) + i) % 7]);
+                txt(row, f.icon, jc::wx_tint(c), 62, 7, 0, jc::wx_icon(c));
+                if (id(wx_mm)[i] >= 0.1f) {
+                  snprintf(b, sizeof(b), "%.0f%%", id(wx_pp)[i]);
+                  txt(row, f.tiny, 0x7DD3FC, 60, 34, 36, b);
+                }
+                snprintf(b, sizeof(b), "%.0f°", id(wx_min)[i]);
+                txt(row, f.med, 0xB4BAC6, 100, 12, 36, b);
+                rect(row, 142, 21, 112, 6, 0x333333, 3);
+                const int x1 = (int) ((id(wx_min)[i] - lo) / (hi - lo) * 112);
+                int x2 = (int) ((id(wx_max)[i] - lo) / (hi - lo) * 112);
+                if (x2 - x1 < 8) x2 = x1 + 8;
+                rect(row, 142 + x1, 21, x2 - x1, 6, 0x34D399, 3);
+                snprintf(b, sizeof(b), "%.0f°", id(wx_max)[i]);
+                txt(row, f.med, 0xFFFFFF, 262, 12, 38, b);
+              }
+            }
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "${weather_title}"}
+        - obj: {id: wx_box, x: 0, y: 42, width: 100%, height: 278, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_RIGHT, x: -10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F0450"}}],
+             on_click: [{script.execute: fetch_weather}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

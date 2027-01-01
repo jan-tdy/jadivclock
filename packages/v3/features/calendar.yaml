@@ -1,0 +1,291 @@
+# Home Assistant calendar: the next event on the home screen and a week view
+# (five days in landscape, three in portrait).
+#
+#   calendar_entity   calendar.family
+#
+# The week view calls `calendar.get_events`, so "allow the device to perform
+# Home Assistant actions" must be on in the ESPHome integration.
+substitutions:
+  calendar_entity: calendar.family
+
+globals:
+  - id: cal_v_title
+    type: std::vector<std::string>
+  - id: cal_v_day
+    type: std::vector<int>
+  - id: cal_v_s
+    type: std::vector<int>
+  - id: cal_v_e
+    type: std::vector<int>
+  # [0..6] day of month, [7..13] weekday (0 = Sunday), [14] minutes now
+  - id: cal_info
+    type: std::array<int, 16>
+  # 0 loading, 1 ready, 2 failed
+  - id: cal_state
+    type: int
+    initial_value: '0'
+  - id: cal_ms
+    type: uint32_t
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            auto &s = jc::S();
+            s.has_calendar = true;
+            s.calendar_open = []() { id(cal_open).execute(); };
+            jc::add_app("calendar", "Calendar", jc::I_CALENDAR, 0x3FA9F5, 0x17324A, 40,
+                        []() { id(cal_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            api->subscribe_home_assistant_state("${calendar_entity}", "message", [](esphome::StringRef v) {
+              jc::S().event.message = v.str();
+              jc::S().dirty = true;
+            });
+            api->subscribe_home_assistant_state("${calendar_entity}", "start_time", [](esphome::StringRef v) {
+              jc::S().event.start = v.str();
+              jc::S().dirty = true;
+            });
+            api->subscribe_home_assistant_state("${calendar_entity}", "all_day", [](esphome::StringRef v) {
+              jc::S().event.all_day = v.str();
+              jc::S().dirty = true;
+            });
+
+script:
+  - id: cal_render
+    then:
+      - lambda: |-
+          if (lv_screen_active() == id(calendar_page)->obj)
+            lv_obj_send_event(id(calendar_page)->obj, LV_EVENT_SCREEN_LOAD_START, nullptr);
+  - id: cal_prepare
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) return;
+          for (int i = 0; i < 7; i++) {
+            auto d = ESPTime::from_epoch_local(now.timestamp + i * 86400);
+            id(cal_info)[i] = d.day_of_month;
+            id(cal_info)[7 + i] = d.day_of_week - 1;
+          }
+          id(cal_info)[14] = now.hour * 60 + now.minute;
+  - id: cal_open
+    then:
+      - script.execute: cal_prepare
+      - lvgl.page.show: calendar_page
+      - if:
+          condition:
+            lambda: 'return id(cal_ms) == 0 || millis() - id(cal_ms) > 300000UL;'
+          then:
+            - script.execute: cal_fetch
+  # The week from Home Assistant; the template keeps only title, start, end.
+  - id: cal_fetch
+    then:
+      - homeassistant.action:
+          action: calendar.get_events
+          data:
+            entity_id: ${calendar_entity}
+            start_date_time: !lambda |-
+              auto t = id(sntp_time).now();
+              char b[24];
+              snprintf(b, sizeof(b), "%04d-%02d-%02d 00:00:00", t.year, t.month, t.day_of_month);
+              return std::string(b);
+            end_date_time: !lambda |-
+              auto t = ESPTime::from_epoch_local(id(sntp_time).now().timestamp + 7 * 86400);
+              char b[24];
+              snprintf(b, sizeof(b), "%04d-%02d-%02d 00:00:00", t.year, t.month, t.day_of_month);
+              return std::string(b);
+          capture_response: true
+          response_template: >-
+            {% set ns = namespace(o=[]) %}{% for e in response["${calendar_entity}"]["events"][:40] %}{% set ns.o = ns.o + [[e.summary[:48], e.start, e.end]] %}{% endfor %}{{ ns.o | to_json }}
+          on_success:
+            - lambda: |-
+                JsonVariantConst r = response["response"];
+                JsonDocument tmp;
+                if (r.is<const char *>()) {
+                  tmp = json::parse_json(std::string(r.as<const char *>()));
+                  r = tmp.as<JsonVariantConst>();
+                }
+                if (!r.is<JsonArrayConst>()) {
+                  ESP_LOGW("cal", "unexpected answer from calendar.get_events");
+                  id(cal_state) = 2;
+                  return;
+                }
+                auto days = [](int y, int m, int d) -> long {
+                  y -= m <= 2;
+                  long era = (y >= 0 ? y : y - 399) / 400;
+                  unsigned yoe = (unsigned) (y - era * 400);
+                  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+                  return era * 146097 + (long) (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+                };
+                auto now = id(sntp_time).now();
+                const long today = days(now.year, now.month, now.day_of_month);
+                id(cal_v_title).clear(); id(cal_v_day).clear(); id(cal_v_s).clear(); id(cal_v_e).clear();
+                auto add = [](const std::string &title, int day, int s, int e) {
+                  if (day < 0 || day > 6 || id(cal_v_title).size() >= 60) return;
+                  id(cal_v_title).push_back(title);
+                  id(cal_v_day).push_back(day);
+                  id(cal_v_s).push_back(s);
+                  id(cal_v_e).push_back(e);
+                };
+                for (JsonArrayConst ev : r.as<JsonArrayConst>()) {
+                  const char *title = ev[0] | "";
+                  const char *a = ev[1] | "";
+                  const char *b = ev[2] | "";
+                  int y1, m1, d1, h1 = 0, n1 = 0, y2, m2, d2, h2 = 0, n2 = 0;
+                  const int got = sscanf(a, "%d-%d-%dT%d:%d", &y1, &m1, &d1, &h1, &n1);
+                  if (got < 3 || sscanf(b, "%d-%d-%dT%d:%d", &y2, &m2, &d2, &h2, &n2) < 3) continue;
+                  const int first = (int) (days(y1, m1, d1) - today);
+                  const int last = (int) (days(y2, m2, d2) - today);
+                  if (got == 3) {
+                    // all day, the end date is exclusive
+                    for (int d = first; d < last || d == first; d++) add(title, d, -1, -1);
+                  } else {
+                    add(title, first, h1 * 60 + n1, last > first ? 24 * 60 : h2 * 60 + n2);
+                  }
+                }
+                id(cal_state) = 1;
+                id(cal_ms) = millis() | 1;
+            - script.execute: cal_render
+          on_error:
+            - lambda: 'id(cal_state) = 2;'
+            - script.execute: cal_render
+
+lvgl:
+  pages:
+    - id: calendar_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const bool land = jc::S().landscape;
+            // tabs shared with the task list, only when it is installed
+            const bool tabs = (bool) jc::S().todo_today;
+            lv_obj_t *tb[3] = {id(tab_c_today), id(tab_c_over), id(tab_c_cal)};
+            for (auto *o : tb) {
+              if (tabs) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+              else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+            }
+            const int top = tabs ? 80 : 46;
+            const int W = land ? 480 : 320, H = (land ? 320 : 480) - top;
+            lv_obj_t *box = id(cal_box);
+            lv_obj_clean(box);
+            lv_obj_set_y(box, top);
+            lv_obj_set_size(box, W, H);
+            const lv_font_t *f_ti = jc::S().f.tiny, *f_md = jc::S().f.med;
+            auto txt = [](lv_obj_t *p, const lv_font_t *f, uint32_t col, int x, int y, int w, const char *s) {
+              lv_obj_t *l = jc::label(p, f, col, x, y, s);
+              if (w) {
+                lv_obj_set_width(l, w);
+                lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+              }
+              return l;
+            };
+            if (id(cal_state) != 1) {
+              txt(box, f_md, 0xD6DAE3, 0, 60, W,
+                  id(cal_state) == 2 ? "Could not load the calendar" : "Loading calendar...");
+              return;
+            }
+            static const char *const dni[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static const uint32_t bg[5] = {0x10324A, 0x3D2C0E, 0x12392A, 0x3F1B2E, 0x2B2150};
+            static const uint32_t fg[5] = {0x38BDF8, 0xFFB020, 0x34D399, 0xF472B6, 0xA78BFA};
+            const int days = land ? 5 : 3, axis = 24, cw = (W - axis - 4) / days;
+            const int H0 = 6, PH = 34;  // first hour shown, pixels per hour
+            const int count = (int) id(cal_v_title).size();
+            auto colour = [](const std::string &s) {
+              unsigned h = 0;
+              for (char c : s) h = h * 31 + (unsigned char) c;
+              return (int) (h % 5);
+            };
+            char b[16];
+            for (int d = 0; d < days; d++) {
+              const int x = axis + d * cw;
+              txt(box, f_ti, d == 0 ? 0xFFFFFF : 0x8E95A3, x, 0, cw, dni[id(cal_info)[7 + d]]);
+              if (d == 0) jc::box(box, x + cw / 2 - 13, 15, 26, 24, 0xE5383B, 12);
+              snprintf(b, sizeof(b), "%d", id(cal_info)[d]);
+              txt(box, f_md, 0xFFFFFF, x, 16, cw, b);
+              int all = 0, first = -1;
+              for (int i = 0; i < count; i++)
+                if (id(cal_v_day)[i] == d && id(cal_v_s)[i] < 0) {
+                  all++;
+                  if (first < 0) first = i;
+                }
+              if (all) {
+                const int c = colour(id(cal_v_title)[first]);
+                lv_obj_t *chip = jc::box(box, x + 1, 42, cw - 2, 17, bg[c], 5);
+                std::string s = all > 1 ? "+" + std::to_string(all - 1) + " " + id(cal_v_title)[first] : id(cal_v_title)[first];
+                lv_obj_t *l = txt(chip, f_ti, fg[c], 3, 1, 0, s.c_str());
+                lv_obj_set_size(l, cw - 7, 15);
+                lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_CLIP);
+              }
+            }
+            const int gh = H - 63;
+            lv_obj_t *grid = jc::box(box, 0, 63, W, gh, 0x000000, 0);
+            lv_obj_add_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+            for (int h = H0; h <= 24; h++) {
+              const int y = (h - H0) * PH + 6;
+              jc::box(grid, axis, y, W - axis - 4, 1, 0x262626, 0);
+              snprintf(b, sizeof(b), "%d", h);
+              txt(grid, f_ti, 0x8E95A3, 4, y - 7, 0, b);
+            }
+            for (int d = 0; d < days; d++) {
+              // events of the day in start order, side by side where they overlap
+              int idx[24], m = 0;
+              for (int i = 0; i < count && m < 24; i++) {
+                if (id(cal_v_day)[i] != d || id(cal_v_s)[i] < 0) continue;
+                int k = m++;
+                while (k > 0 && id(cal_v_s)[idx[k - 1]] > id(cal_v_s)[i]) {
+                  idx[k] = idx[k - 1];
+                  k--;
+                }
+                idx[k] = i;
+              }
+              int ends[3] = {0, 0, 0}, lane[24], lanes = 1;
+              for (int k = 0; k < m; k++) {
+                int l = 0;
+                while (l < 2 && ends[l] > id(cal_v_s)[idx[k]]) l++;
+                lane[k] = l;
+                ends[l] = id(cal_v_e)[idx[k]];
+                if (l + 1 > lanes) lanes = l + 1;
+              }
+              for (int k = 0; k < m; k++) {
+                const int i = idx[k];
+                int s = id(cal_v_s)[i] - H0 * 60, e = id(cal_v_e)[i] - H0 * 60;
+                if (s < 0) s = 0;
+                int h = (e - s) * PH / 60 - 1;
+                if (h < 16) h = 16;
+                const int w = (cw - 2) / lanes, c = colour(id(cal_v_title)[i]);
+                lv_obj_t *ev = jc::box(grid, axis + d * cw + 1 + lane[k] * w, s * PH / 60 + 6, w - 1, h, bg[c], 5);
+                jc::box(ev, 0, 0, 3, h, fg[c], 0);
+                lv_obj_t *l = txt(ev, f_ti, 0xFFFFFF, 5, 1, 0, id(cal_v_title)[i].c_str());
+                lv_obj_set_size(l, w - 7, h - 2);
+                lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+              }
+            }
+            const int nowm = id(cal_info)[14] - H0 * 60;
+            if (nowm >= 0) jc::box(grid, axis, nowm * PH / 60 + 6, cw, 2, 0xE5383B, 0);
+            lv_obj_update_layout(grid);
+            int sy = (nowm - 60) * PH / 60;
+            const int max_y = (24 - H0) * PH + 14 - gh;
+            if (sy > max_y) sy = max_y;
+            if (sy < 0) sy = 0;
+            lv_obj_scroll_to_y(grid, sy, LV_ANIM_OFF);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Calendar"}
+        - button: {id: tab_c_today, align: TOP_MID, x: -105, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x1A1A1A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Today"}}], on_click: [{lambda: 'if (jc::S().todo_today) jc::S().todo_today();'}]}
+        - button: {id: tab_c_over, align: TOP_MID, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x1A1A1A, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Overdue"}}], on_click: [{lambda: 'if (jc::S().todo_overdue) jc::S().todo_overdue();'}]}
+        - button: {id: tab_c_cal, align: TOP_MID, x: 105, y: 42, width: 102, height: 32, radius: 16, bg_color: 0x0EA5E9, widgets: [{label: {align: CENTER, text_font: f_small, text_color: 0xFFFFFF, text: "Calendar"}}], on_click: [{script.execute: cal_open}]}
+        - obj: {id: cal_box, x: 0, y: 80, width: 100%, height: 240, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_RIGHT, x: -10, y: 6, width: 44, height: 32, ext_click_area: 12, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F0450"}}],
+             on_click: [{script.execute: cal_prepare}, {script.execute: cal_fetch}]}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}

@@ -1,0 +1,249 @@
+# Home Assistant lights: home screen cards, a popup and a page with all of them.
+#
+#   jc_lights:                       # up to 8
+#     - {name: "Living room", entity: light.living_room}
+#     - {name: "Hall", entity: light.hall, color_temp: false}
+#
+# `color_temp: false` hides the colour temperature slider.
+substitutions:
+  jc_lights: []
+
+globals:
+  - id: popup_lamp
+    type: int
+    initial_value: '0'
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        - lambda: |-
+            <% for l in jc_lights %>
+            jc::add_light(${ l.name | tojson }, ${ l.entity | tojson }, ${ "true" if l.get("color_temp", True) else "false" });
+            <% endfor %>
+            auto &s = jc::S();
+            if (s.lights.empty()) return;
+            s.light_open = [](int i) { id(lamp_open).execute(i); };
+            s.light_toggle = [](int i) { id(light_toggle).execute(i); };
+            s.light_brightness = [](int i, int v) { id(light_brightness).execute(i, v); };
+            s.light_kelvin = [](int i, int v) { id(light_kelvin).execute(i, v); };
+            s.refreshers.push_back([]() { id(lamp_sync).execute(); });
+            jc::add_app("lights", "Lights", jc::I_BULB, 0xFFC233, 0x3A2E0E, 10,
+                        []() { id(lights_open).execute(); });
+    - priority: 600
+      then:
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            for (int i = 0; i < (int) jc::S().lights.size(); i++) {
+              const char *entity = jc::S().lights[i].entity;
+              api->subscribe_home_assistant_state(entity, nullptr, [i](esphome::StringRef v) {
+                jc::S().lights[i].on = v.str() == "on";
+                jc::S().dirty = true;
+              });
+              api->subscribe_home_assistant_state(entity, "brightness", [i](esphome::StringRef v) {
+                jc::S().lights[i].brightness = jc::to_float(v.str());
+                jc::S().dirty = true;
+              });
+              api->subscribe_home_assistant_state(entity, "color_temp_kelvin", [i](esphome::StringRef v) {
+                jc::S().lights[i].kelvin = jc::to_float(v.str());
+                jc::S().dirty = true;
+              });
+            }
+
+script:
+  - id: lights_open
+    then:
+      - lvgl.page.show: lights_page
+  - id: light_toggle
+    parameters:
+      i: int
+    then:
+      - homeassistant.action:
+          action: light.toggle
+          data:
+            entity_id: !lambda 'return std::string(jc::S().lights[i].entity);'
+  - id: light_brightness
+    parameters:
+      i: int
+      value: int
+    then:
+      - if:
+          condition:
+            lambda: 'return value < 1;'
+          then:
+            - homeassistant.action:
+                action: light.turn_off
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().lights[i].entity);'
+          else:
+            - homeassistant.action:
+                action: light.turn_on
+                data:
+                  entity_id: !lambda 'return std::string(jc::S().lights[i].entity);'
+                  brightness_pct: !lambda 'return to_string(value);'
+  - id: light_kelvin
+    parameters:
+      i: int
+      value: int
+    then:
+      - homeassistant.action:
+          action: light.turn_on
+          data:
+            entity_id: !lambda 'return std::string(jc::S().lights[i].entity);'
+            color_temp_kelvin: !lambda 'return to_string(value);'
+  - id: lamp_open
+    parameters:
+      which: int
+    then:
+      - lambda: |-
+          if (which < 0 || which >= (int) jc::S().lights.size()) return;
+          id(popup_lamp) = which;
+          const jc::Light &l = jc::S().lights[which];
+          lv_label_set_text(id(lbl_lamp_title), l.name);
+          // without colour temperature the popup is shorter
+          lv_obj_set_height(id(lamp_panel), l.color_temp ? 304 : 218);
+          if (l.color_temp) {
+            lv_obj_remove_flag(id(lbl_lamp_ct), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(id(sl_lamp_ct), LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_obj_add_flag(id(lbl_lamp_ct), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(id(sl_lamp_ct), LV_OBJ_FLAG_HIDDEN);
+          }
+          lv_obj_set_style_bg_color(id(sl_lamp_br), lv_color_hex(jc::S().accent), LV_PART_INDICATOR);
+          lv_obj_remove_flag(id(lamp_dlg), LV_OBJ_FLAG_HIDDEN);
+      - script.execute: lamp_sync
+  - id: lamp_sync
+    then:
+      - lambda: |-
+          if (lv_obj_has_flag(id(lamp_dlg), LV_OBJ_FLAG_HIDDEN)) return;
+          if (id(popup_lamp) >= (int) jc::S().lights.size()) return;
+          const jc::Light &l = jc::S().lights[id(popup_lamp)];
+          if (!lv_obj_has_state(id(sl_lamp_br), LV_STATE_PRESSED)) {
+            lv_slider_set_value(id(sl_lamp_br), jc::light_percent(l), LV_ANIM_OFF);
+            lv_label_set_text(id(lbl_lamp_val), jc::light_text(l).c_str());
+          }
+          if (!std::isnan(l.kelvin)) jc::set_slider(id(sl_lamp_ct), (int) l.kelvin);
+          lv_label_set_text(id(lbl_lamp_toggle), l.on ? "Turn off" : "Turn on");
+          lv_obj_set_style_bg_color(id(btn_lamp_toggle), lv_color_hex(l.on ? 0x333333 : 0x0EA5E9), LV_PART_MAIN);
+
+lvgl:
+  pages:
+    - id: lights_page
+      bg_color: 0x000000
+      scrollable: false
+      scrollbar_mode: "OFF"
+      on_load:
+        - lambda: |-
+            const int W = jc::S().landscape ? 480 : 320, H = (jc::S().landscape ? 320 : 480) - 46;
+            lv_obj_set_size(id(lights_box), W, H);
+            jc::lights_build(id(lights_box), W, H);
+      widgets:
+        - label: {align: TOP_MID, y: 12, text_font: f_med, text_color: 0xFFFFFF, text: "Lights"}
+        - obj: {id: lights_box, x: 0, y: 46, width: 320, height: 434, bg_opa: TRANSP, border_width: 0, pad_all: 0, radius: 0, scrollable: false}
+        - button:
+            {align: TOP_LEFT, x: 10, y: 6, width: 44, height: 32, ext_click_area: 18, styles: st_back,
+             widgets: [{label: {align: CENTER, text_font: f_icon_s, text_color: 0xFFFFFF, text: "\U000F004D"}}],
+             on_click: [{script.execute: goto_home}]}
+  top_layer:
+    widgets:
+      - obj:
+          id: lamp_dlg
+          hidden: true
+          align: TOP_LEFT
+          width: 100%
+          height: 100%
+          bg_opa: TRANSP
+          border_width: 0
+          radius: 0
+          pad_all: 0
+          scrollable: false
+          on_click:
+            - lvgl.widget.hide: lamp_dlg
+          widgets:
+            - obj:
+                id: lamp_panel
+                align: CENTER
+                width: 300
+                height: 304
+                bg_color: 0x1A1A1A
+                radius: 22
+                border_width: 2
+                border_color: 0x6B7280
+                pad_all: 0
+                scrollable: false
+                widgets:
+                  - label: {id: lbl_lamp_title, align: TOP_LEFT, x: 18, y: 14, width: 210, height: 32, long_mode: DOT, text_font: f_status, text_color: 0xFFFFFF, text: "Light"}
+                  - button:
+                      align: TOP_RIGHT
+                      x: -10
+                      y: 10
+                      width: 44
+                      height: 36
+                      ext_click_area: 14
+                      styles: st_back
+                      widgets:
+                        - label: {align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "X"}
+                      on_click:
+                        - lvgl.widget.hide: lamp_dlg
+                  - label: {align: TOP_LEFT, x: 18, y: 56, text_font: f_small, text_color: 0xD6DAE3, text: "Brightness"}
+                  - label: {id: lbl_lamp_val, align: TOP_RIGHT, x: -18, y: 56, text_font: f_small, text_color: 0xFFFFFF, text: "--"}
+                  - slider:
+                      id: sl_lamp_br
+                      align: TOP_MID
+                      y: 80
+                      width: 268
+                      height: 64
+                      radius: 16
+                      min_value: 0
+                      max_value: 100
+                      value: 0
+                      bg_color: 0x333333
+                      bg_opa: COVER
+                      pad_all: 0
+                      indicator: {bg_color: 0xFFC233, bg_opa: COVER, radius: 16}
+                      knob: {bg_opa: TRANSP, border_width: 0, shadow_width: 0, pad_all: 0}
+                      on_release:
+                        - script.execute:
+                            id: light_brightness
+                            i: !lambda 'return id(popup_lamp);'
+                            value: !lambda 'return (int) lv_slider_get_value(id(sl_lamp_br));'
+                  - label: {id: lbl_lamp_ct, align: TOP_LEFT, x: 18, y: 154, text_font: f_small, text_color: 0xD6DAE3, text: "Colour temperature"}
+                  - slider:
+                      id: sl_lamp_ct
+                      align: TOP_MID
+                      y: 178
+                      width: 268
+                      height: 42
+                      radius: 16
+                      min_value: 2000
+                      max_value: 6500
+                      value: 3000
+                      bg_color: 0xFF9F43
+                      bg_grad_color: 0xD6E8FF
+                      bg_grad_dir: HOR
+                      bg_opa: COVER
+                      pad_all: 0
+                      indicator: {bg_opa: TRANSP}
+                      knob: {bg_color: 0xFFFFFF, bg_opa: COVER, border_width: 3, border_color: 0x333333, shadow_width: 0}
+                      on_release:
+                        - lambda: |-
+                            int v = (int) lv_slider_get_value(id(sl_lamp_ct));
+                            lv_slider_set_value(id(sl_lamp_ct), ((v + 125) / 250) * 250, LV_ANIM_OFF);
+                        - script.execute:
+                            id: light_kelvin
+                            i: !lambda 'return id(popup_lamp);'
+                            value: !lambda 'return (int) lv_slider_get_value(id(sl_lamp_ct));'
+                  - button:
+                      id: btn_lamp_toggle
+                      align: BOTTOM_MID
+                      y: -16
+                      width: 268
+                      height: 52
+                      radius: 16
+                      bg_color: 0x0EA5E9
+                      widgets:
+                        - label: {id: lbl_lamp_toggle, align: CENTER, text_font: f_med, text_color: 0xFFFFFF, text: "Turn on"}
+                      on_click:
+                        - script.execute:
+                            id: light_toggle
+                            i: !lambda 'return id(popup_lamp);'
